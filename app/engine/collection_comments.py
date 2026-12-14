@@ -19,11 +19,9 @@ from app.platforms.bilibili import cookie_map_from_state as bili_cookie_map
 from app.platforms.channels import ChannelsProtocolClient
 from app.platforms.douyin import (
     DouyinClient,
-    cli_comment_to_parsed_record,
     cookie_from_state as douyin_cookie_from_state,
     parse_aweme,
     parse_comment,
-    pick_authorized_cli_client,
     safe_title,
 )
 from app.platforms.douyin.extract import Aweme, MediaItem
@@ -38,35 +36,51 @@ class CollectionCommentsMixin:
     @staticmethod
     def _upsert_content(job: KeywordCollectionJob, keyword: str, aweme: Aweme,
                         author_id: str, xsec_token: str, xsec_source: str,
-                        detail_error: str) \
+                        detail_error: str, *, source_only: bool = False) \
             -> KeywordCollectionContent:
         with get_session() as session:
+            # SQLite 先取得写锁，再查重；不在持锁期间等待网络或文件下载。
+            session.connection().exec_driver_sql("BEGIN IMMEDIATE")
             row = session.exec(
                 select(KeywordCollectionContent)
                 .where(KeywordCollectionContent.job_id == job.id)
-                .where(KeywordCollectionContent.keyword == keyword)
+                .where(KeywordCollectionContent.platform == job.platform)
                 .where(KeywordCollectionContent.aweme_id == aweme.aweme_id)
+                .order_by((KeywordCollectionContent.download_status == "done").desc(),
+                          KeywordCollectionContent.id)
             ).first()
             if row is None:
                 row = KeywordCollectionContent(
                     job_id=job.id, platform=job.platform, keyword=keyword,
                     aweme_id=aweme.aweme_id,
                 )
-            row.desc = aweme.desc
-            row.author_name = aweme.author_name
-            row.author_id = author_id
-            row.source_url = aweme.source_url
+            elif keyword and keyword not in row.source_keywords:
+                row.matched_keywords = json.dumps([*row.source_keywords[1:], keyword], ensure_ascii=False)
+            if source_only or row.download_status == "downloading":
+                session.add(row)
+                session.commit()
+                session.refresh(row)
+                return row
+            row.desc = aweme.desc or row.desc
+            row.author_name = aweme.author_name or row.author_name
+            row.author_id = author_id or row.author_id
+            row.source_url = aweme.source_url or row.source_url
             row.media_type = aweme.media_type
-            row.create_time = aweme.create_time
-            row.cover_url = aweme.cover or ""
+            row.create_time = aweme.create_time or row.create_time
+            row.cover_url = aweme.cover or row.cover_url
             row.like_count = aweme.like_count
             row.comment_count = aweme.comment_count
-            row.media_json = _media_json(aweme)
-            row.xsec_token = xsec_token
-            row.xsec_source = xsec_source
+            if aweme.medias:
+                row.media_json = _media_json(aweme)
+            if xsec_token:
+                row.xsec_token = xsec_token
+                row.xsec_source = xsec_source
             row.error = detail_error
             wants_download = _collection_should_download(aweme, job)
-            if wants_download and aweme.medias and row.download_status != "done":
+            if row.download_status == "done":
+                # 续跑返回的精简卡片可能没有媒体地址，不得降级已下载的作品。
+                pass
+            elif wants_download and aweme.medias:
                 row.download_status = "pending"
             elif (wants_download and not aweme.medias
                   and job.platform == "shipinhao"):
@@ -79,7 +93,7 @@ class CollectionCommentsMixin:
             elif wants_download and not aweme.medias:
                 row.download_status = "failed"
                 row.error = detail_error or "未取得媒体地址"
-            elif not wants_download and row.download_status != "done":
+            elif not wants_download:
                 row.download_status = "skipped"
             session.add(row)
             session.commit()
@@ -87,6 +101,73 @@ class CollectionCommentsMixin:
         if aweme.cover and not (wants_download and aweme.medias):
             thumb_cache.schedule_thumb_prewarm([aweme.cover], platform=job.platform)
         return row
+
+    def _settle_unfinished_job_downloads(self, job_id: int) -> int:
+        """采集任务结束或中断后，回收其仍停留在 pending/downloading 且无在途手动协程的作品。"""
+        inflight: set[int] = self.__dict__.setdefault("_manual_col_dl_inflight", set())
+        task_map: dict[int, asyncio.Task] = self.__dict__.setdefault("_collection_download_tasks", {})
+        settled_ids: list[int] = []
+        with get_session() as session:
+            rows = session.exec(
+                select(KeywordCollectionContent)
+                .where(KeywordCollectionContent.job_id == job_id)
+                .where(KeywordCollectionContent.download_status.in_(("pending", "downloading")))
+            ).all()
+            for row in rows:
+                cid = row.id
+                if cid is None or cid in inflight:
+                    continue
+                live = task_map.get(cid)
+                if live is not None and not live.done():
+                    continue
+                row.download_status = "skipped"
+                session.add(row)
+                settled_ids.append(cid)
+            if settled_ids:
+                session.commit()
+        for cid in settled_ids:
+            progress_hub.unregister_cancel(f"download:collection:{cid}")
+            progress_hub.remove(f"download:collection:{cid}")
+        return len(settled_ids)
+
+    async def cancel_collection_download(
+        self,
+        content_id: int,
+        *,
+        clear_error: bool = True,
+        timeout: float = 1.5,
+    ) -> bool:
+        """立即取消单条采集作品的在途或排队下载，落库为 skipped 并释放进度总线。"""
+        task_map: dict[int, asyncio.Task] = self.__dict__.setdefault("_collection_download_tasks", {})
+        canceled_set: set[int] = self.__dict__.setdefault("_canceled_collection_downloads", set())
+        inflight: set[int] = self.__dict__.setdefault("_manual_col_dl_inflight", set())
+        canceled_set.add(content_id)
+        task = task_map.get(content_id)
+        if task is not None and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+            try:
+                await asyncio.wait({task}, timeout=max(0.1, float(timeout)))
+            except Exception:
+                pass
+        if task_map.get(content_id) is task:
+            task_map.pop(content_id, None)
+        inflight.discard(content_id)
+        progress_hub.unregister_cancel(f"download:collection:{content_id}")
+        changed = False
+        with get_session() as session:
+            row = session.get(KeywordCollectionContent, content_id)
+            if row and row.download_status in {"pending", "downloading", "failed"}:
+                row.download_status = "skipped"
+                if clear_error:
+                    row.error = ""
+                session.add(row)
+                session.commit()
+                changed = True
+            elif row and row.download_status == "skipped":
+                changed = True
+        progress_hub.remove(f"download:collection:{content_id}")
+        canceled_set.discard(content_id)
+        return changed
 
     async def _download(self, job: KeywordCollectionJob,
                         content: KeywordCollectionContent, aweme: Aweme,
@@ -97,6 +178,20 @@ class CollectionCommentsMixin:
             return (content.download_status == "done"), ""
         task_key = f"download:collection:{content.id}"
         title = (content.desc or aweme.desc or f"作品 {content.aweme_id}")[:80]
+        task_map: dict[int, asyncio.Task] = self.__dict__.setdefault("_collection_download_tasks", {})
+        cur_task = asyncio.current_task()
+        registered_self = False
+        owner = task_map.get(content.id)
+        if owner is not None and owner is not cur_task and not owner.done():
+            return False, "该作品正在下载，请勿重复提交"
+        if cur_task is not None and content.id is not None and (owner is None or owner.done()):
+            task_map[content.id] = cur_task
+            registered_self = True
+        if content.id is not None:
+            progress_hub.register_cancel(
+                task_key,
+                lambda cid=content.id: self.cancel_collection_download(cid),
+            )
         with get_session() as session:
             row = session.get(KeywordCollectionContent, content.id)
             if row:
@@ -118,7 +213,7 @@ class CollectionCommentsMixin:
             determinate=False,
             percent=None,
             unit="bytes",
-            cancelable=False,
+            cancelable=True,
             extra={"job_id": job.id, "content_id": content.id},
         )
         root = Path(job.download_dir).expanduser() if job.download_dir else \
@@ -198,8 +293,8 @@ class CollectionCommentsMixin:
         except asyncio.CancelledError:
             with get_session() as session:
                 row = session.get(KeywordCollectionContent, content.id)
-                if row and row.download_status == "downloading":
-                    row.download_status = "pending"
+                if row and row.download_status in {"pending", "downloading"}:
+                    row.download_status = "skipped"
                     session.add(row)
                     session.commit()
             progress_hub.upsert(
@@ -218,6 +313,12 @@ class CollectionCommentsMixin:
                 cancelable=False,
             )
             raise
+        except Exception as exc:
+            ok, local_path, error = False, "", (str(exc) or repr(exc))[:300]
+        finally:
+            if registered_self and content.id is not None and task_map.get(content.id) is cur_task:
+                task_map.pop(content.id, None)
+            progress_hub.unregister_cancel(task_key)
         with get_session() as session:
             row = session.get(KeywordCollectionContent, content.id)
             if row:
@@ -391,6 +492,7 @@ class CollectionCommentsMixin:
         from app.services import collections as collections_service
 
         inflight: set[int] = self.__dict__.setdefault("_manual_col_dl_inflight", set())
+        task_map: dict[int, asyncio.Task] = self.__dict__.setdefault("_collection_download_tasks", {})
         sem: asyncio.Semaphore = self.__dict__.setdefault(
             "_manual_col_dl_sem",
             asyncio.Semaphore(max(1, min(3, int(getattr(self.cfg.engine, "worker_pool_size", 2) or 2)))),
@@ -409,7 +511,7 @@ class CollectionCommentsMixin:
                 if row is None or row.job_id != job_id:
                     missing += 1
                     continue
-                if cid in inflight or row.download_status == "downloading":
+                if cid in inflight or (cid in task_map and not task_map[cid].done()):
                     skipped_running += 1
                     continue
                 if row.download_status == "done" and collections_service._collection_local_media_paths(row):
@@ -420,6 +522,28 @@ class CollectionCommentsMixin:
                 session.add(row)
                 inflight.add(cid)
                 queued_ids.append(cid)
+                progress_hub.upsert(
+                    f"download:collection:{cid}",
+                    immediate=True,
+                    category="collection_download",
+                    title=str(row.desc or row.aweme_id or f"作品 #{cid}")[:80],
+                    platform=str(job.platform or ""),
+                    account_id=job.account_id,
+                    source_tab="collections",
+                    status="queued",
+                    phase="queued",
+                    phase_label="已加入批量下载队列",
+                    detail=f"采集任务 #{job.id} · {row.keyword}",
+                    determinate=False,
+                    percent=None,
+                    unit="bytes",
+                    cancelable=True,
+                    extra={"job_id": job.id, "content_id": cid},
+                )
+                progress_hub.register_cancel(
+                    f"download:collection:{cid}",
+                    lambda _cid=cid: self.cancel_collection_download(_cid),
+                )
             if queued_ids:
                 session.commit()
 
@@ -435,14 +559,38 @@ class CollectionCommentsMixin:
                         cur.download_status = "skipped"
                         session.add(cur)
                         session.commit()
+                progress_hub.remove(f"download:collection:{cid}")
                 raise
             except Exception as exc:
                 log.warning("采集结果批量补下载异常(job=%s content=%s): %s", job_id, cid, exc)
+                with get_session() as session:
+                    cur = session.get(KeywordCollectionContent, cid)
+                    if cur and cur.download_status in {"pending", "downloading"}:
+                        cur.download_status = "failed"
+                        cur.error = (str(exc) or repr(exc))[:300]
+                        session.add(cur)
+                        session.commit()
+                progress_hub.update_if_exists(
+                    f"download:collection:{cid}",
+                    immediate=True,
+                    status="failed",
+                    phase="failed",
+                    phase_label="下载失败",
+                    error=(str(exc) or repr(exc))[:300],
+                    determinate=False,
+                    percent=None,
+                    cancelable=False,
+                )
             finally:
                 inflight.discard(cid)
+                cur_t = asyncio.current_task()
+                if cur_t is not None and task_map.get(cid) is cur_t:
+                    task_map.pop(cid, None)
+                progress_hub.unregister_cancel(f"download:collection:{cid}")
 
         for cid in queued_ids:
             bg_task = asyncio.create_task(_run_one(cid))
+            task_map[cid] = bg_task
             app_runtime._background_tasks.add(bg_task)
             bg_task.add_done_callback(lambda t: app_runtime._background_tasks.discard(t))
 
@@ -465,38 +613,6 @@ class CollectionCommentsMixin:
             self.cfg.engine, "douyin_read_mode", "hybrid") or "hybrid").lower()
         if mode not in {"api", "hybrid", "browser"}:
             mode = "hybrid"
-
-        # 优先使用抖音官方 CLI 读取评论（免签名、免弹验证码，支持一级与二级回复分页）
-        if (
-            mode != "browser"
-            and bool(getattr(self.cfg.engine, "douyin_open_cli_use_for_comments_read", True))
-        ):
-            data_dir = Path(self.cfg.db_path).expanduser().resolve().parent
-            cli_client = pick_authorized_cli_client(
-                self.cfg,
-                data_dir,
-                preferred_account_id=getattr(account, "id", None),
-                allow_any_authorized=(account is None),
-            )
-            if cli_client is not None:
-                try:
-                    cli_cmts, cli_err = await cli_client.fetch_comments(
-                        aweme.aweme_id,
-                        max_pages=max(1, min(10, math.ceil(limit / 20))),
-                        page_size=20,
-                        with_replies=include_replies,
-                        max_reply_pages=max(1, min(5, math.ceil(limit / 20))),
-                    )
-                    if not cli_err:
-                        parsed_cli = [cli_comment_to_parsed_record(item) for item in cli_cmts]
-                        if not include_replies:
-                            parsed_cli = [item for item in parsed_cli if not item.get("reply_to")]
-                        if parsed_cli or aweme.comment_count == 0:
-                            return self._dedupe_comments(parsed_cli, limit), ""
-                    else:
-                        log.debug("抖音官方 CLI 采集评论失败(%s)，回退原通道: %s", aweme.aweme_id, cli_err[:120])
-                except Exception as exc:
-                    log.debug("抖音官方 CLI 采集评论异常(%s)，回退原通道: %s", aweme.aweme_id, type(exc).__name__)
 
         error = ""
         raw: list[dict] = []
@@ -726,8 +842,12 @@ class CollectionCommentsMixin:
 
     @staticmethod
     def _persist_comments(job_id: int, content_id: int, platform: str,
-                          aweme_id: str, comments: list[dict]) -> int:
+                          aweme_id: str, comments: list[dict], *, complete: bool) -> int:
         with get_session() as session:
+            session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            content = session.get(KeywordCollectionContent, content_id)
+            if not content or (content.job_id, content.platform, content.aweme_id) != (job_id, platform, aweme_id):
+                return 0
             known = set(session.exec(
                 select(KeywordCollectionComment.comment_id)
                 .where(KeywordCollectionComment.job_id == job_id)
@@ -735,7 +855,7 @@ class CollectionCommentsMixin:
             ).all())
             added = 0
             for item in comments:
-                cid = str(item.get("comment_id") or "")
+                cid = str(item.get("comment_id") or "").strip()
                 if not cid or cid in known:
                     continue
                 known.add(cid)
@@ -751,9 +871,8 @@ class CollectionCommentsMixin:
                     reply_to=item.get("reply_to") or "",
                 ))
                 added += 1
-            content = session.get(KeywordCollectionContent, content_id)
-            if content:
-                content.collected_comment_count = len(known)
-                session.add(content)
+            content.collected_comment_count = len(known)
+            content.comments_complete = complete
+            session.add(content)
             session.commit()
         return added

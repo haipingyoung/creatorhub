@@ -73,7 +73,21 @@ async def _open_target_profile(mgr, identity, platform, target_uid, target_sec_u
             await page.bring_to_front()
         except Exception:
             pass
-        await mgr.xhs_interaction.pause(0.25, 0.55)
+        # 模拟打开主页后的自然浏览停顿与轻滚，避免 0.3s 闪点闪关触发行为风控
+        await mgr.xhs_interaction.pause(1.6, 3.2)
+        try:
+            await mgr.xhs_interaction.scroll_step(
+                page,
+                distance=int(mgr.xhs_interaction.rng.randint(180, 420)),
+                settle=False,
+            )
+            await mgr.xhs_interaction.pause(0.5, 1.1)
+            await mgr.xhs_interaction.scroll_step(
+                page, direction=-1, distance=260, settle=False
+            )
+            await mgr.xhs_interaction.pause(0.4, 0.9)
+        except Exception:
+            pass
     else:
         await human_wait(page, 1800)
     return ctx, page
@@ -262,6 +276,7 @@ async def do_follow(mgr: BrowserManager, identity, platform: str, target_uid: st
             after = await _wait_flip(
                 page, want_following, interaction=interaction)
             if after and _is_following(after) == want_following:
+                await interaction.pause(1.0, 2.1)
                 return True, ""
             return False, (f"{want}结果未确认:按钮仍是「{after}」;"
                            "为避免重复操作，本次不再点击")
@@ -278,6 +293,7 @@ async def do_follow(mgr: BrowserManager, identity, platform: str, target_uid: st
                 await _dismiss_confirm(page)
             after = await _wait_flip(page, want_following)
             if after and _is_following(after) == want_following:
+                await interaction.pause(1.0, 2.1)
                 return True, ""
             # 空点:重新取一次 locator(翻转失败时 DOM 可能已被 React 换掉)
             btn, cur = await _follow_button(page)
@@ -385,8 +401,14 @@ async def send_dm(mgr: BrowserManager, identity, platform: str, target_uid: str 
         )
     if platform == "youtube":
         return False, "unavailable:YouTube 平台暂不提供站内私信功能"
-    url = _DM_ENTRY_URL.get(platform, _DM_ENTRY_URL["douyin"]).format(
-        sec=sec, uid=target_uid or sec)
+    if platform == "shipinhao":
+        return False, "unavailable:视频号暂不支持自动私信发送，请在桌面微信中收发"
+    if platform == "tiktok":
+        return False, "unavailable:TikTok 暂不支持自动私信发送，请点「打开浏览器收发」手动操作"
+    entry_tpl = _DM_ENTRY_URL.get(platform)
+    if not entry_tpl:
+        return False, f"unavailable:暂不支持 {platform} 平台自动私信发送"
+    url = entry_tpl.format(sec=sec, uid=target_uid or sec)
     if platform == "instagram":
         from app.platforms.instagram import InstagramClient
         cookie_s = await _ig_cookie_str(mgr, identity)
@@ -423,11 +445,14 @@ async def send_dm(mgr: BrowserManager, identity, platform: str, target_uid: str 
     if platform == "xhs" and not _xhs_visible:
         async def _send_on_page(page):
             await page.goto(url, wait_until="domcontentloaded", timeout=30000)
-            await mgr.xhs_interaction.pause(0.25, 0.55)
+            await mgr.xhs_interaction.pause(1.2, 2.5)
             if "passport" in page.url or "/login" in page.url:
                 return False, "logged_out:账号未登录"
-            return await send_xhs_dm_page(
+            ok, err = await send_xhs_dm_page(
                 mgr, page, text, on_submit=on_submit)
+            if ok:
+                await mgr.xhs_interaction.pause(1.0, 1.9)
+            return ok, err
 
         visible_page = getattr(mgr, "visible_page", None)
         if callable(visible_page):
@@ -470,7 +495,7 @@ async def send_dm(mgr: BrowserManager, identity, platform: str, target_uid: str 
                 await page.bring_to_front()
             except Exception:
                 pass
-            await mgr.xhs_interaction.pause(0.25, 0.55)
+            await mgr.xhs_interaction.pause(1.2, 2.4)
         else:
             await human_wait(page, 1800)
         if "passport" in page.url or "/login" in page.url:

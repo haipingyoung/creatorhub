@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useCallback, useRef } from "react";
 import { Icon } from "../ui/primitives";
 import {
   PF_MAP,
@@ -29,15 +29,18 @@ export function MatrixOverviewCommand({ ctx }) {
   const bridge = window.CreatorHubBridge;
   const scope = ctx.globalMode ? "all" : ctx.platform;
 
+  const request = useRef(0);
   const load = useCallback(async () => {
+    const serial = ++request.current;
     try {
       const res = await matrixApi(`/api/matrix/overview?platform=${encodeURIComponent(scope)}`);
+      if (request.current !== serial) return;
       setData(res);
       syncHeaderPlatformBadges(res.platform_strip, hideIdlePlatforms, scope);
     } catch (_) {
       // Fall back gracefully if offline
     } finally {
-      setLoading(false);
+      if (request.current === serial) setLoading(false);
     }
   }, [scope, hideIdlePlatforms]);
 
@@ -49,7 +52,10 @@ export function MatrixOverviewCommand({ ctx }) {
     }, 10000);
     const onRefresh = () => load();
     window.addEventListener("creatorhub:matrix:refresh", onRefresh);
+    window.addEventListener("creatorhub:accounts-changed", onRefresh);
     return () => {
+      request.current++;
+      window.removeEventListener("creatorhub:accounts-changed", onRefresh);
       clearInterval(timer);
       window.removeEventListener("creatorhub:matrix:refresh", onRefresh);
     };
@@ -110,7 +116,7 @@ export function MatrixOverviewCommand({ ctx }) {
   const alertPills = [
     alerts.invalid_accounts > 0 && {
       key: "invalid", tone: "danger", icon: "alert",
-      label: `${alerts.invalid_accounts} 个账号登录失效`, sub: "点击连续扫码补登",
+      label: `${alerts.invalid_accounts} 个账号待登录 / 授权`, sub: "查看需要补登的账号",
       onClick: () => jumpAccountFilter("invalid"),
     },
     alerts.proxy_issues > 0 && {
@@ -194,9 +200,6 @@ export function MatrixOverviewCommand({ ctx }) {
           </button>
           <button type="button" className="ghost sm" onClick={() => window.exportMonitorReport?.()}>
             <Icon name="download" /><span>导出监控报表</span>
-          </button>
-          <button type="button" className="sm" onClick={jumpPublish}>
-            <Icon name="send" /><span>{ctx.globalMode ? "矩阵多号群发" : `发布 ${pfName} 内容`}</span>
           </button>
         </div>
       </div>
@@ -425,7 +428,10 @@ export function MatrixOverviewCommand({ ctx }) {
           <section className="mx-ov-card">
             <div className="mx-sec-head">
               <h3><Icon name="bolt" />{ctx.globalMode ? "近 7 日跨平台产出趋势" : `近 7 日 ${pfName} 产出趋势`}</h3>
-              <span className="mut" style={{ fontSize: "11.5px" }}>作品 / 评论 / 发布</span>
+              <div className="mx-trend-legend" aria-label="柱体图例">
+                <span><i className="dot-content" aria-hidden="true" />作品</span>
+                <span><i className="dot-comment" aria-hidden="true" />评论</span>
+              </div>
             </div>
             <div className="mx-mini-bars">
               {(series.days || []).map((day, idx) => {

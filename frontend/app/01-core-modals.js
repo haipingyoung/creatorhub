@@ -1,5 +1,8 @@
 // 01-core-modals.js — 核心网络请求封装、全局忙碌指示器、表单辅助与通用对话框模态。
 const $ = (id) => document.getElementById(id);
+function cleanLogText(s) {
+  return String(s || "").replace(/\u001b\[[0-9;]*[A-Za-z]/g, "").replace(/\u001b\][^\u0007]*\u0007/g, "");
+}
 // 有用户发起的慢操作(开浏览器抓评论/发评论/解析链接等)在进行时,暂停 8 秒轮询刷新,
 // 否则定时重渲染会把按钮的「…中」加载态冲掉。
 let INFLIGHT = 0;
@@ -162,19 +165,22 @@ function apiUploadWithProgress(path, formData, { onProgress = null, signal = nul
 window.apiUploadWithProgress = apiUploadWithProgress;
 
 const api = async (path, opts) => {
-  const workbenchRequest = globalThis.CreatorHubWorkbench?.requestStarted?.({ path, method: (opts?.method || "GET").toUpperCase() });
-  _apiActive++; _barSync();
+  opts = { ...(opts || {}) };
+  const quiet = Boolean(opts.quiet);
+  delete opts.quiet;
+  const method = (opts.method || "GET").toUpperCase();
+  const workbenchRequest = globalThis.CreatorHubWorkbench?.requestStarted?.({ path, method });
+  if (!quiet) { _apiActive++; _barSync(); }
   let timeout = null, timedOut = false;
   try {
-    opts = { ...(opts || {}) };
-    if (typeof navigator !== "undefined" && !navigator.onLine && opts.method && opts.method.toUpperCase() !== "GET") {
+    if (typeof navigator !== "undefined" && !navigator.onLine && method !== "GET") {
       throw new Error("当前离线，内容已保留；连接恢复后请手动提交");
     }
     // Bound read-only refreshes; never abort a write and imply it was not sent.
-    if ((!opts.method || opts.method.toUpperCase() === "GET") && !opts.signal) {
+    if (method === "GET" && !opts.signal) {
       const controller = new AbortController();
       opts.signal = controller.signal;
-      timeout = setTimeout(() => { timedOut = true; controller.abort(); }, 60000);
+      timeout = setTimeout(() => { timedOut = true; controller.abort(); }, quiet ? 30000 : 60000);
     }
     const headers = new Headers(opts.headers || {});
     try {
@@ -195,14 +201,17 @@ const api = async (path, opts) => {
       return await r.json();
     };
     const result = window.CreatorHubSubmissions ? await window.CreatorHubSubmissions.run(path, opts, send) : await send(opts);
-    globalThis.CreatorHubWorkbench?.requestResult?.({ path, request: workbenchRequest, ok: true, method: (opts.method || "GET").toUpperCase() });
+    globalThis.CreatorHubWorkbench?.requestResult?.({ path, request: workbenchRequest, ok: true, method });
     return result;
   } catch (e) {
     _apiFailures++;
-    globalThis.CreatorHubWorkbench?.requestResult?.({ path, request: workbenchRequest, ok: false, method: (opts?.method || "GET").toUpperCase() });
+    globalThis.CreatorHubWorkbench?.requestResult?.({ path, request: workbenchRequest, ok: false, method });
     if (timedOut) throw new Error("读取超时，请稍后重试");
     throw e;
-  } finally { clearTimeout(timeout); _apiActive--; _barSync(); }
+  } finally {
+    clearTimeout(timeout);
+    if (!quiet) { _apiActive = Math.max(0, _apiActive - 1); _barSync(); }
+  }
 };
 
 // ─── UI helpers ───
@@ -235,14 +244,18 @@ async function withBusy(btn, label, fn) {
 // 从内联 onclick 处理器里拿到被点的按钮(event 在同步阶段有效)
 function evtBtn() { try { return event.target.closest("button"); } catch (e) { return null; } }
 function toast(msg, type = "info", ms = 3600) {
+  const rawText = String(msg ?? "");
+  const displayMsg = rawText.length > 360
+    ? rawText.slice(0, 340).trimEnd() + "…（详细报错请查看页面提示或日志）"
+    : rawText;
   // Composer errors belong beside its return action, not over the retry button.
-  if (globalThis.CreatorHubWorkbench?.feedback?.({ message: msg, type })) return;
+  if (globalThis.CreatorHubWorkbench?.feedback?.({ message: displayMsg, type })) return;
   const box = $("toasts");
   const el = document.createElement("div");
   el.className = `toast ${type}`;
   el.setAttribute("role", type === "err" ? "alert" : "status");
   const sym = type === "ok" ? "i-check" : type === "err" ? "i-x" : "i-info";
-  el.innerHTML = `${ic(sym)}<span>${esc(msg)}</span>` +
+  el.innerHTML = `${ic(sym)}<span>${esc(displayMsg)}</span>` +
     `<button class="toast-close" type="button" aria-label="关闭提示">${ic("i-x")}</button>`;
   box.appendChild(el);
   let timer = null;
@@ -486,9 +499,11 @@ async function uiModalOk() {
   }
   if (success) _uiClose(value);
 }
-function _uiOpen(title, hint, { okText = "确定", danger = false, wide = false, submit = null, icon = "i-edit", busyText = "保存中", noticeText = undefined } = {}) {
+function _uiOpen(title, hint, { okText = "确定", danger = false, wide = false, submit = null, icon = "i-edit", busyText = "保存中", noticeText = undefined, hideCancel = false } = {}) {
   const previousExtraAction = $("ui-extra-action");
   if (previousExtraAction) previousExtraAction.remove();
+  const cancelBtn = document.querySelector("#ui-actions > .ghost");
+  if (cancelBtn) cancelBtn.hidden = !!hideCancel;
   $("ui-title").textContent = title || "";
   $("ui-hint").textContent = hint || "";
   $("ui-hint").hidden = !hint;
@@ -536,7 +551,7 @@ function uiConfirm({ title = "确认", message = "", okText = "确定", danger =
   });
 }
 // 下拉选择。options:[{value,label,disabled}]。返回选中 value 或 null(取消)
-function uiSelect({ title, hint, options, value }) {
+function uiSelect({ title, hint, options, value, okText = "确定" }) {
   return new Promise(res => {
     _uiResolve = res; _uiCancelVal = null;
     _uiGetVal = () => { const el = $("ui-body").querySelector("select,input,textarea"); return el ? el.value : ""; };
@@ -545,7 +560,7 @@ function uiSelect({ title, hint, options, value }) {
       options.map(o => `<option value="${esc(o.value)}"${o.value === value ? " selected" : ""}${o.disabled ? " disabled" : ""}>${esc(o.label)}</option>`).join("") +
       `</select>`;
     enhanceSelect($("ui-sel"));
-    _uiOpen(title, hint, { icon: "i-list" });
+    _uiOpen(title, hint, { icon: "i-list", okText });
   });
 }
 // 文本输入(单行或多行)。返回字符串或 null(取消)

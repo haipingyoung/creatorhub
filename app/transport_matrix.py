@@ -17,27 +17,25 @@ from typing import Any, Iterable
 TRANSPORT_SPECS: tuple[dict[str, Any], ...] = (
     # Douyin reads controlled by douyin_read_mode.
     {"platform": "douyin", "operation": "keyword_collection", "label": "关键词采集",
-     "setting": "douyin_read_mode", "api": True, "browser": True, "cli": True,
-     "hybrid_order": "api_first",
-     "note": "已启用并授权官方 CLI 时优先走 OpenAPI V3 搜索与评论抓取（零验证码）；未命中时回退网页 API/浏览器"},
+     "setting": "douyin_read_mode", "api": True, "browser": True,
+     "hybrid_order": "api_first"},
     {"platform": "douyin", "operation": "public_monitor", "label": "公开作品/评论/弹幕监控",
-     "setting": "douyin_read_mode", "api": True, "browser": True, "cli": True,
-     "auth_protocol": "douyin-open-cli OAuth / a_bogus + account-bound webSign",
-     "wire_protocol": "OpenAPI HTTPS JSON / WebSocket protobuf",
-     "note": "评论监控在已启用官方 CLI 时优先走 OpenAPI 稳定分页，其余监控保持原生通道"},
+     "setting": "douyin_read_mode", "api": True, "browser": True,
+     "auth_protocol": "a_bogus + account-bound webSign",
+     "wire_protocol": "HTTPS JSON / WebSocket protobuf"},
     {"platform": "douyin", "operation": "account_works", "label": "本账号作品同步",
-     "setting": "douyin_read_mode", "api": True, "browser": True, "cli": True},
+     "setting": "douyin_read_mode", "api": True, "browser": True, "cli": True,
+     "note": "已启用并授权官方 CLI 时优先走官方 video list 同步本账号作品；未命中时回退网页 API/浏览器"},
     {"platform": "douyin", "operation": "share_download", "label": "通用链接下载详情",
      "setting": "douyin_read_mode", "api": True, "browser": True,
      "hybrid_order": "api_first",
      "note": "默认优先 API，普通读取失败时回退账号浏览器；登录失效或安全验证时停止"},
     {"platform": "douyin", "operation": "own_work_comments", "label": "本账号作品评论抓取",
-     "setting": "douyin_read_mode", "api": True, "browser": True, "cli": True},
+     "setting": "douyin_read_mode", "api": True, "browser": True},
     {"platform": "douyin", "operation": "following_list", "label": "关注列表同步",
      "setting": "douyin_read_mode", "api": True, "browser": True},
     {"platform": "douyin", "operation": "account_profile", "label": "账号资料/登录态体检",
-     "setting": "douyin_profile_mode", "api": True, "browser": True, "cli": True,
-     "note": "已授权官方 CLI 的抖音号体检与每日粉丝快照优先走 OpenAPI user profile（免开浏览器）"},
+     "setting": "douyin_profile_mode", "api": True, "browser": True},
     {"platform": "douyin", "operation": "followers_list", "label": "粉丝列表同步",
      "setting": "douyin_followers_mode", "api": True, "browser": True,
      "note": "直连接口受账号风控影响时，混合模式会回退浏览器"},
@@ -50,9 +48,8 @@ TRANSPORT_SPECS: tuple[dict[str, Any], ...] = (
      "note": "API 按本账号作品 ID 读取弹幕；浏览器模式保留创作中心流程"},
     # Douyin writes controlled by douyin_write_mode.
     {"platform": "douyin", "operation": "comment_write", "label": "评论/回复发送",
-     "setting": "douyin_write_mode", "api": True, "browser": True, "cli": True,
-     "hybrid_order": "api_first",
-     "note": "支持浏览器、网页 API 或抖音官方 CLI（开启并完成 CLI 扫码授权后自动生效）"},
+     "setting": "douyin_write_mode", "api": True, "browser": True,
+     "hybrid_order": "api_first"},
     {"platform": "douyin", "operation": "follow_write", "label": "关注/取关",
      "setting": "douyin_write_mode", "api": True, "browser": True,
      "hybrid_order": "api_first"},
@@ -61,11 +58,8 @@ TRANSPORT_SPECS: tuple[dict[str, Any], ...] = (
      "hybrid_order": "api_first", "auth_protocol": "account Cookie",
      "wire_protocol": "imapi protobuf"},
     {"platform": "douyin", "operation": "publish", "label": "发布作品",
-     "setting": "douyin_publish_mode", "api": False, "browser": True, "cli": True,
-     "requires_douyin_open_cli": True,
-     "auth_protocol": "douyin-open-cli OAuth (video.create) / creator.douyin.com RPA",
-     "wire_protocol": "OpenAPI HTTPS JSON + multipart / Browser RPA",
-     "note": "视频与封面支持抖音官方 CLI 直发；图文与存草稿箱固定走创作中心浏览器"},
+     "setting": "douyin_publish_mode", "api": False, "browser": True,
+     "note": "当前仅支持浏览器发布"},
 
     # XHS modes that are actually configurable today.
     {"platform": "xhs", "operation": "public_monitor", "label": "作品/关键词/公开评论读取",
@@ -111,10 +105,19 @@ TRANSPORT_SPECS: tuple[dict[str, Any], ...] = (
     # than being silently grouped under a global API selector.
     {"platform": "kuaishou", "operation": "account_management", "label": "作品/评论/关注/写入",
      "setting": "", "fixed": "browser", "api": False, "browser": True},
+    {"platform": "kuaishou", "operation": "dm_sync", "label": "私信会话/历史同步",
+     "setting": "", "fixed": "unavailable", "api": False, "browser": False,
+     "note": "快手普通账号网页端未开放完整私信收件箱，暂不支持自动同步；请点「打开浏览器收发」或使用快手 App"},
     {"platform": "shipinhao", "operation": "account_management", "label": "作品/评论/发布",
      "setting": "", "fixed": "browser", "api": False, "browser": True,
      "auth_protocol": "X-WECHAT-UIN + device fingerprint + plugin session",
      "wire_protocol": "JSON / form requests"},
+    {"platform": "shipinhao", "operation": "dm_sync", "label": "私信会话/历史同步",
+     "setting": "", "fixed": "unavailable", "api": False, "browser": False,
+     "note": "视频号网页端暂不支持私信会话同步，请在桌面微信中收发"},
+    {"platform": "tiktok", "operation": "dm_sync", "label": "私信会话/历史同步",
+     "setting": "", "fixed": "unavailable", "api": False, "browser": False,
+     "note": "TikTok 暂未开放网页私信同步，请点「打开浏览器收发」手动操作"},
     {"platform": "shipinhao", "operation": "finder_protocol", "label": "搜索/创作者/全量评论协议采集",
      "setting": "channels_read_mode", "api": True, "browser": True,
      "hybrid_order": "api_first",
@@ -128,6 +131,12 @@ TRANSPORT_SPECS: tuple[dict[str, Any], ...] = (
      "requires_channels_cdp": True,
      "auth_protocol": "finderGetCommentDetail + finder-preview API + WxIsaac64 128KiB XOR",
      "wire_protocol": "HTTPS JSON + encrypted MP4 stream"},
+    {"platform": "shipinhao", "operation": "home_feed", "label": "本机微信首页推荐流（被动旁路捕获优先）",
+     "setting": "channels_read_mode", "api": True, "browser": False,
+     "requires_channels_cdp": True,
+     "auth_protocol": "WeixinJSBridge 只读旁路观察 + Finder Stream 能力探测",
+     "wire_protocol": "Same-origin Loopback WS",
+     "note": "开启内置视频号代理后，在桌面微信刷首页推荐流即可零风控实时去重入库"},
     # Bilibili WBI / Cookie / Broadcast Protobuf + member.bilibili.com RPA.
     {"platform": "bilibili", "operation": "public_monitor", "label": "空间/搜索/评论/弹幕读取",
      "setting": "bilibili_read_mode", "api": True, "browser": True,
@@ -429,39 +438,10 @@ def resolve_transport(cfg: Any, platform: str, operation: str,
         else:
             effective = "unavailable"
             reason = str(spec.get("note") or "该操作不支持原生协议")
-    elif configured == "cli":
-        if spec.get("cli"):
-            cli_state = _douyin_open_cli_readiness(cfg)
-            if cli_state["ready"]:
-                effective = "cli"
-                reason = "使用抖音官方 CLI（需目标账号已完成官方 CLI 扫码授权）"
-            else:
-                effective = "unavailable"
-                reason = (
-                    "未检测到 douyin-open-cli，请前往「设置 → 抖音官方 CLI」安装或指定路径"
-                    if not cli_state["installed"]
-                    else "尚未启用抖音官方 CLI 通道，请在「设置 → 抖音官方 CLI」开启"
-                )
-        elif spec.get("browser"):
-            effective = "browser"
-            reason = "抖音官方 CLI 暂不支持该操作，继续使用浏览器通道"
-        else:
-            effective = "unavailable"
-            reason = "该操作不支持官方 CLI"
     elif configured == "manual" and spec.get("manual"):
         effective = "manual"
     elif configured in {"hybrid", "auto"}:
-        if spec.get("requires_douyin_open_cli") and spec.get("cli") and spec.get("browser"):
-            cli_state = _douyin_open_cli_readiness(cfg)
-            if cli_state["ready"]:
-                effective = "hybrid"
-                reason = "视频投稿优先走抖音官方 CLI，图文/存草稿或未授权时自动回退浏览器"
-            else:
-                effective = "browser"
-                reason = (
-                    "抖音官方 CLI 未启用或未安装，当前回退创作中心浏览器发布"
-                )
-        elif spec.get("api") and spec.get("browser"):
+        if spec.get("api") and spec.get("browser"):
             effective = "hybrid"
         elif spec.get("api"):
             effective = "api"
@@ -476,7 +456,10 @@ def resolve_transport(cfg: Any, platform: str, operation: str,
     elif configured == "browser" and not spec.get("browser"):
         effective = "unavailable"
         reason = str(spec.get("note") or "该操作不支持浏览器")
-    elif configured not in {"api", "browser", "cli", "manual", "unavailable"}:
+    elif configured == "unavailable":
+        effective = "unavailable"
+        reason = str(spec.get("note") or "")
+    elif configured not in {"api", "browser", "manual", "unavailable"}:
         effective = "unavailable"
         reason = "配置值无效"
 

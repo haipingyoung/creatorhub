@@ -298,8 +298,8 @@ function onAcKind() {
 }
 function populateAcAccount() {
   const sel = $("ac-acc"); if (!sel) return;
-  sel.innerHTML = accOptions(ACCOUNTS, `请选择${PF_NAME[PLATFORM] || "当前平台"}账号(必选)`);
-  if (ACCOUNTS.length) sel.value = String(ACCOUNTS[0].id);
+  const usable = ACCOUNTS.filter(a => a.status === "active");
+  syncAccountOptions(sel, usable, `请选择${PF_NAME[PLATFORM] || "当前平台"}账号(必选)`, { defaultId: usable[0]?.id });
   syncAcCreatePolicySummary();
   csSyncAll();
 }
@@ -601,7 +601,16 @@ async function refreshCommentRules() {
     const tgt = r.mode === "auto_comment"
       ? (r.target_kind === "keyword" ? "#" + esc(r.keyword) : esc((r.sec_uid || "").slice(0, 14)))
       : (r.target_kind === "work" ? esc(r.aweme_id) : "");
-    const acc = (ACCOUNTS.find(a => a.id === r.account_id) || {}).nickname || ("#" + r.account_id);
+    const accObj = r.account_id ? ACCOUNTS.find(a => a.id === r.account_id) : null;
+    const acc = (accObj && accObj.nickname) || r.account_nickname || ("#" + r.account_id);
+    const accStatus = r.account_id ? (r.account_status || (accObj ? accObj.status : "missing")) : "";
+    const accInvalid = Boolean(r.account_id && accStatus && accStatus !== "active");
+    const accCell = accInvalid
+      ? `<div>${esc(acc)}</div><div class="ic-text" style="font-size:11.5px;margin-top:2px;color:var(--danger)" title="绑定账号登录态已失效或已删除，自动执行已拦截，请重新登录或编辑更换账号">${ic("i-info")}${accStatus === "missing" ? "账号已删除" : "登录失效"}</div>`
+      : esc(acc);
+    const rulePill = (r.enabled && accInvalid)
+      ? `<span class="pill invalid" title="绑定账号登录态已失效或已删除，已拦截自动执行">${accStatus === "missing" ? "账号已删" : "账号失效"}</span>`
+      : `<span class="pill ${r.enabled ? "done" : "paused"}">${r.enabled ? "运行中" : "已停用"}</span>`;
     const cm = r.compose_mode || (r.use_ai ? "ai_with_fallback" : "template_only");
     const presetName = r.ai_preset_id ? (presets.find(p => p.id === r.ai_preset_id)?.name || r.ai_preset_id) : "";
     const badges = [
@@ -620,10 +629,10 @@ async function refreshCommentRules() {
       <td><b>${esc(r.name)}</b><div class="ac-rule-meta">${badges}</div></td>
       <td>${AC_MODE_T[r.mode] || r.mode}</td>
       <td class="wrap" style="max-width:180px">${AC_KIND_T[r.target_kind] || r.target_kind}${tgt ? `<div class="mut">${tgt}</div>` : ""}</td>
-      <td>${esc(acc)}</td>
+      <td>${accCell}</td>
       <td class="mut num">${esc(capTxt)} · ${Math.round(r.interval_seconds / 60)}分<div class="mut">单轮≤${r.max_per_run} · ≥${r.min_gap_seconds}s</div></td>
-      <td class="mut num">${r.last_run_at ? new Date(r.last_run_at + "Z").toLocaleString() : "—"}${r.last_error ? ` <span class="warn-ic" title="${esc(r.last_error)}">${ic("i-info")}</span>` : ""}${autoRunHint(r.next_auto_run_at)}</td>
-      <td><span class="pill ${r.enabled ? "done" : "paused"}">${r.enabled ? "运行中" : "已停用"}</span></td>
+      <td class="mut num">${r.last_run_at ? new Date(r.last_run_at + "Z").toLocaleString() : "—"}${r.last_error ? ` <span class="warn-ic" title="${esc(r.last_error)}">${ic("i-info")}</span>` : ""}${accInvalid ? "" : autoRunHint(r.next_auto_run_at)}</td>
+      <td>${rulePill}</td>
       <td class="acttd">
         <button class="ghost sm" onclick="previewRule(${r.id})">试跑预览</button>
         <button class="ghost sm" onclick="editRule(${r.id})">编辑</button>
@@ -1104,6 +1113,8 @@ let TASK_QUEUE_LOADING = false;
 let TASK_QUEUE_REFRESH_PENDING = false;
 let TASK_QUEUE_BADGE_LOADING = false;
 const TASK_QUEUE_SELECTED = new Set();
+const TASK_QUEUE_SELECTED_META = new Map();
+let TASK_QUEUE_PAGE_ITEMS = new Map();
 
 const TASK_QUEUE_RAW_STATUS = {
   draft: "草稿待审", pending: "等待执行", running: "采集中", publishing: "发布中",
@@ -1169,6 +1180,9 @@ function queueProgressTaskKey(item) {
 
 function renderTaskQueueProgressHtml(item, liveTask = null) {
   const prog = window.CreatorHubProgress;
+  if (item.stuck && !liveTask) {
+    return `<div class="queue-progress-cell"><div class="queue-progress-meta is-stuck">已中断 / 无后台任务</div></div>`;
+  }
   const p = liveTask
     ? {
         percent: liveTask.percent,
@@ -1220,7 +1234,8 @@ function renderTaskQueueProgressHtml(item, liveTask = null) {
     return `<div class="queue-progress-cell"><div class="queue-progress-meta">${esc(p?.phase_label || (item.status === "canceled" ? "已取消" : item.status === "skipped" ? "已跳过" : "100% · 已完成"))}</div></div>`;
   }
   if (st === "failed") {
-    return `<div class="queue-progress-cell"><div class="queue-progress-meta" style="color:var(--danger)">${esc(p?.phase_label || "执行中断")}</div></div>`;
+    if (!p?.phase_label || item.status === "uncertain" || item.status === "partial") return "";
+    return `<div class="queue-progress-cell"><div class="queue-progress-meta" style="color:var(--danger)">${esc(p.phase_label)}</div></div>`;
   }
   if (p && p.determinate && Number.isFinite(Number(p.percent)) && Number(p.percent) > 0) {
     const pct = Math.max(0, Math.min(100, Math.round(Number(p.percent))));
@@ -1232,31 +1247,170 @@ function renderTaskQueueProgressHtml(item, liveTask = null) {
   return `<div class="queue-progress-cell"><div class="queue-progress-meta">${esc(p?.phase_label || "等待调度")}</div></div>`;
 }
 
+function diagnoseQueueTask(queueType, id, platform = "", title = "") {
+  const detail = { task_type: queueType, id: Number(id), platform: platform || "", title: title || "" };
+  window.__creatorHubPendingDiagnose = detail;
+  window.dispatchEvent(new CustomEvent("creatorhub:assistant:diagnose", { detail }));
+  switchTab("agent", true);
+}
+
+function toggleQueueNoteExpand(el) {
+  if (!el) return;
+  el.classList.toggle("is-expanded");
+}
+
+async function suggestQueueLogin(platform, purpose) {
+  const approved = await uiConfirm({
+    title: "暂无可用" + purpose + "账号",
+    message: "请先登录" + (PF_NAME[platform] || "同平台") + "的" + purpose + "号或混合号。",
+    okText: "去账号矩阵",
+  });
+  if (!approved) return;
+  if (GLOBAL_MODE || PLATFORM !== platform) switchPlatform(platform);
+  switchTab("accounts", true);
+}
+
+async function resumeQueuedCollection(item, button) {
+  const original = Number(item.account_id || 0);
+  let accountId = 0;
+  if (collectionRequiresAccount(item.platform)) {
+    const accounts = await withBusy(button, "读取中", () => api("/api/accounts?platform=" + encodeURIComponent(item.platform)));
+    const choices = collectionAccounts(item.platform, accounts);
+    if (!choices.length) return suggestQueueLogin(item.platform, "采集");
+    const available = choices.some(a => a.id === original);
+    const options = choices.map(a => ({ value: String(a.id),
+      label: (a.alias || a.nickname || "账号") + " #" + a.id + (a.id === original ? " · 原账号" : "") }));
+    if (!available) options.unshift({ value: "", label: "请选择新的采集账号", disabled: true });
+    const choice = await uiSelect({
+      title: "继续采集 #" + item.id + " · " + PF_NAME[item.platform],
+      hint: "保留已有作品和评论。换号将更新任务绑定；沿用原账号时会同步并关闭其验证窗口。",
+      options, value: available ? String(original) : "", okText: "确认续跑",
+    });
+    if (!choice) return;
+    accountId = Number(choice);
+  } else if (!await uiConfirm({ title: "继续采集 #" + item.id, message: "使用本机微信继续采集，保留已有结果。", okText: "确认续跑" })) return;
+  await withBusy(button, "提交中", () => api("/api/collections/" + item.id + "/retry", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ original_account_id: original, account_id: accountId }),
+  }));
+  toast("采集已重新排队，已有结果会自动去重", "ok");
+}
+
+async function recoverQueueItem(button, changeAccount = false) {
+  const item = TASK_QUEUE_PAGE_ITEMS.get(button.closest("tr").dataset.queueKey);
+  if (!item?.help || item.status === "uncertain" || button.disabled) return;
+  const action = changeAccount && item.help.can_change
+    ? (item.queue_type === "collections" ? "resume" : "edit") : item.help.action;
+  if (action === "login") return relogin(item.account_id, item.help.login.scope);
+  if (action === "risk") {
+    openTaskQueueSource("risk-control", null, item.platform);
+    globalThis.CreatorHubWorkbench?.showSection?.("risk-control", "status");
+    return;
+  }
+  try {
+    if (action === "resume") await resumeQueuedCollection(item, button);
+    else if (action === "edit") {
+      const filter = "?platform=" + encodeURIComponent(item.platform);
+      const [tasks, accounts] = await withBusy(button, "读取中", () =>
+        Promise.all([api("/api/publish" + filter), api("/api/accounts" + filter)]));
+      const task = tasks.find(t => t.id === item.id && t.status === "failed");
+      if (!task) throw new Error("发布任务状态已变化，请重新查看");
+      await editPublish(item.id, { task, accounts });
+    } else if (action === "download") {
+      const path = item.queue_type === "collection_downloads"
+        ? `/api/collections/${item.parent_id}/contents/${item.id}/download`
+        : `/api/contents/${item.id}/retry-download`;
+      const result = await withBusy(button, "下载中", () => api(path, { method: "POST" }));
+      if (!result?.ok) throw new Error(result?.error || "下载未完成");
+      toast("下载完成，可在素材库复用", "ok");
+    }
+  } catch (e) { toast(e.message, "err", 6000); }
+  finally {
+    if (CURRENT_TAB === "queue") await refreshTaskQueue();
+    await refreshTaskQueueBadge({ quiet: true });
+  }
+}
+
 function taskQueueRow(item) {
-  const stateMeta = TASK_QUEUE_STATE_META[item.state] || [item.state || "未知", "skipped"];
   const rawStatus = TASK_QUEUE_RAW_STATUS[item.status] || item.status || "未知";
+  const stateMeta = ["uncertain", "partial"].includes(item.status)
+    ? [rawStatus, "pending"]
+    : TASK_QUEUE_STATE_META[item.state] || [item.state || "未知", "skipped"];
   const account = item.account_name || (item.account_id ? `账号 #${item.account_id}` : item.platform === "shipinhao" ? "本机微信客户端" : "未绑定账号");
-  const scheduled = item.scheduled_at ? `<b>计划 ${taskQueueDate(item.scheduled_at)}${item.schedule_needs_confirmation ? "（待确认时区）" : ""}</b>` : "";
+  const pfColor = (typeof PF_BRAND_COLOR !== "undefined" && PF_BRAND_COLOR[item.platform]) || "#64748b";
+  const pfName = PF_NAME[item.platform] || item.platform || "其他";
+  const scheduled = item.scheduled_at ? `<b>计划 ${taskQueueDate(item.scheduled_at)}${item.schedule_needs_confirmation ? "（待确认）" : ""}</b>` : `<b class="is-asap">尽快执行</b>`;
   const created = item.created_at ? `<small>创建 ${taskQueueDate(item.created_at)}</small>` : "";
-  const nextAllowed = item.next_allowed_at ? `<small>最早继续：${taskQueueDate(item.next_allowed_at)}</small>` : "";
-  const reason = item.blocked_reason || item.error || "—";
-  const reasonClass = item.error && !item.blocked_reason ? " has-error" : "";
-  const signal = item.blocked_signal ? `<small>信号：${esc(item.blocked_signal)}</small>` : "";
+  const rawReason = cleanLogText(item.blocked_reason || item.error || "");
+  const hasError = Boolean(item.error && !item.blocked_reason);
+  const hasWarn = Boolean(item.blocked_reason || item.next_allowed_at || item.blocked_signal);
+  const noteParts = [];
+  if (rawReason && rawReason !== "—") noteParts.push(esc(rawReason));
+  if (item.blocked_signal) noteParts.push(`<span class="q-note-meta">信号：${esc(item.blocked_signal)}</span>`);
+  if (item.next_allowed_at) noteParts.push(`<span class="q-note-meta">最早继续：${taskQueueDate(item.next_allowed_at)}</span>`);
+  const noteClass = hasError ? "is-err" : hasWarn ? "is-warn" : "";
+  const help = item.help || {};
+  const noteHtml = help.reason
+    ? noteParts.length ? `<details class="queue-reason"><summary>${esc(help.reason)}</summary><div>${noteParts.join(" · ")}</div></details>`
+      : `<div class="queue-reason">${esc(help.reason)}</div>`
+    : noteParts.length
+    ? `<div class="q-note ${noteClass}" title="点击展开或收起完整说明" onclick="toggleQueueNoteExpand(this)"><span class="q-note-text">${noteParts.join(" · ")}</span></div>`
+    : "";
   const stopKey = `${item.queue_type}:${Number(item.id)}`;
   const progKey = queueProgressTaskKey(item);
   const liveTask = progKey ? window.CreatorHubProgress?.getTask?.(progKey) : null;
-  const selectable = ["collections", "publishes", "comments", "actions"].includes(item.queue_type)
-    && !["done", "canceled", "skipped", "uncertain"].includes(item.status);
+  const canStop = item.can_stop !== undefined
+    ? Boolean(item.can_stop)
+    : (!["done", "canceled", "skipped", "uncertain"].includes(item.status));
+  const canDelete = item.can_delete !== undefined
+    ? Boolean(item.can_delete)
+    : !["publishing", "doing", "uncertain"].includes(item.status);
+  const selectable = canStop || canDelete;
+  const stuckBadge = item.stuck ? `<span class="queue-stuck-tag">已卡死</span>` : "";
+  const sourceLbl = taskQueueSourceLabel(item.source_tab);
+  const canDiagnose = ["failed", "blocked"].includes(item.state) || item.status === "uncertain" || item.stuck;
+  const diagnoseSupported = ["collections", "publishes", "comments", "actions"].includes(item.queue_type);
+  const showRawStatus = item.status !== "failed" && rawStatus && rawStatus !== stateMeta[0];
+  const recoveryLabel = { login: help.login?.action, resume: "续跑", edit: "修正", download: "重试下载", risk: "检查限制" }[help.action];
+  const actionsHtml = [
+    item.status === "uncertain"
+      ? `<button type="button" class="ghost sm pub-act-primary" onclick="resolveTaskResult(${jsArg(item.queue_type)},${Number(item.id)})">核对</button>`
+      : recoveryLabel ? `<button type="button" class="ghost sm pub-act-primary" onclick="recoverQueueItem(this)">${esc(recoveryLabel)}</button>`
+      : canStop && item.state !== "failed"
+        ? `<button type="button" class="ghost sm" onclick="stopSingleTaskQueueItem(${jsArg(item.queue_type)},${Number(item.id)})">停止</button>`
+        : "",
+    help.can_change
+      ? `<button type="button" class="ghost sm" onclick="recoverQueueItem(this,true)">换账号</button>`
+      : `<button type="button" class="ghost sm" title="前往${esc(sourceLbl)}" onclick="openTaskQueueSource(${jsArg(item.source_tab)},${Number(item.parent_id || item.id)},${jsArg(item.platform || "")})">查看</button>`,
+    canDiagnose && diagnoseSupported
+      ? `<button type="button" class="ghost sm q-icon-ai" title="交给 AI 助手深度诊断原因与修复步骤" aria-label="AI 诊断任务 #${Number(item.id)}" onclick="diagnoseQueueTask(${jsArg(item.queue_type)},${Number(item.id)},${jsArg(item.platform || "")},${jsArg(item.title || "")})"><svg><use href="#i-sparkles"/></svg></button>`
+      : "",
+    canDelete
+      ? `<button type="button" class="ghost sm pub-icon-del" onclick="deleteSingleTaskQueueItem(${jsArg(item.queue_type)},${Number(item.id)})" title="删除任务" aria-label="删除任务"><svg><use href="#i-trash"/></svg></button>`
+      : "",
+  ].filter(Boolean).join("");
   return `<tr data-queue-key="${esc(stopKey)}"${progKey ? ` data-progress-key="${esc(progKey)}"` : ""}>
     <td class="task-check-cell"><input type="checkbox" class="queue-select" data-queue-type="${esc(item.queue_type)}" data-task-id="${Number(item.id)}" aria-label="选择任务 ${Number(item.id)}" onchange="toggleTaskQueueItem(this)"${selectable ? "" : " disabled"}${TASK_QUEUE_SELECTED.has(stopKey) ? " checked" : ""}></td>
-    <td><span class="pill q bare">${esc(item.queue_label)}</span><small class="mut" style="display:block;margin-top:5px">${esc(PF_NAME[item.platform] || item.platform || "—")}</small></td>
-    <td><div class="queue-copy"><b title="${esc(item.title)}">${esc(item.title)}</b>${item.detail ? `<small title="${esc(item.detail)}">${esc(item.detail)}</small>` : ""}</div></td>
-    <td><div class="queue-account"><b>${esc(account)}</b>${item.account_id ? `<small>ID ${Number(item.account_id)}</small>` : ""}</div></td>
-    <td><div class="queue-time">${scheduled || "尽快执行"}${created}</div></td>
-    <td><span class="pill ${stateMeta[1]}">${esc(stateMeta[0])}</span><small class="mut" style="display:block;margin-top:5px">${esc(rawStatus)}</small></td>
-    <td class="queue-col-progress" data-queue-prog-cell="${esc(progKey || stopKey)}">${renderTaskQueueProgressHtml(item, liveTask)}</td>
-    <td><div class="queue-reason${reasonClass}">${esc(reason)}${signal}${nextAllowed}</div></td>
-    <td class="acttd">${item.status === "uncertain" ? `<button type="button" class="ghost sm" onclick="resolveTaskResult(${jsArg(item.queue_type)},${Number(item.id)})">核对结果</button>` : ""}<button type="button" class="ghost sm" onclick="openTaskQueueSource(${jsArg(item.source_tab)})">${esc(taskQueueSourceLabel(item.source_tab))}</button></td>
+    <td class="q-col-task">
+      <div class="q-meta-strip">
+        <span class="mx-mini-pf inline pub-pf-pill" style="--pf-c:${pfColor}">${esc(pfName)}</span>
+        <span class="q-type-tag" data-qtype="${esc(item.queue_type)}">${esc(item.queue_label)}</span>
+        <span class="q-id-tag">#${Number(item.id)}</span>
+      </div>
+      <div class="queue-copy"><b title="${esc(item.title)}">${esc(item.title)}</b>${item.detail ? `<small title="${esc(item.detail)}">${esc(item.detail)}</small>` : ""}</div>
+    </td>
+    <td class="q-col-account"><div class="queue-account"><b title="${esc(account)}">${esc(account)}</b>${item.account_id ? `<small>ID ${Number(item.account_id)}</small>` : ""}</div></td>
+    <td class="q-col-state">
+      <div class="q-state-top">
+        <span class="pill ${stateMeta[1]}">${esc(stateMeta[0])}</span>
+        ${showRawStatus ? `<span class="q-raw-status">${esc(rawStatus)}</span>` : ""}
+        ${stuckBadge}
+      </div>
+      <div class="q-prog-slot" data-queue-prog-cell="${esc(progKey || stopKey)}">${renderTaskQueueProgressHtml(item, liveTask)}</div>
+      ${noteHtml}
+    </td>
+    <td class="q-col-time"><div class="queue-time">${scheduled}${created}</div></td>
+    <td class="acttd q-col-action"><div class="queue-row-actions">${actionsHtml}</div></td>
   </tr>`;
 }
 
@@ -1264,7 +1418,7 @@ window.addEventListener("creatorhub:progress:update", e => {
   const task = e?.detail?.task;
   if (!task || !task.task_key) return;
   if (typeof CURRENT_TAB !== "undefined" && CURRENT_TAB !== "queue") return;
-  const cells = document.querySelectorAll(`#queue-table td[data-queue-prog-cell]`);
+  const cells = document.querySelectorAll(`#queue-table [data-queue-prog-cell]`);
   for (const cell of cells) {
     if (cell.dataset.queueProgCell === task.task_key) {
       cell.innerHTML = renderTaskQueueProgressHtml({ title: task.title, state: task.status, status: task.status, next_allowed_at: task.next_allowed_at }, task);
@@ -1282,39 +1436,340 @@ setInterval(() => {
   });
 }, 1000);
 
+function _taskQueueSelectedEntries() {
+  return [...TASK_QUEUE_SELECTED].map(key => {
+    const meta = TASK_QUEUE_SELECTED_META.get(key) || TASK_QUEUE_PAGE_ITEMS.get(key);
+    if (meta) return { key, ...meta };
+    const split = key.lastIndexOf(":");
+    return {
+      key,
+      queue_type: key.slice(0, split),
+      id: Number(key.slice(split + 1)),
+      can_stop: true,
+      can_delete: true,
+    };
+  });
+}
+
 function updateTaskQueueSelection() {
-  const button = $("queue-batch-stop");
-  if (button) {
-    button.disabled = TASK_QUEUE_SELECTED.size === 0;
-    button.lastChild.textContent = TASK_QUEUE_SELECTED.size ? `停止所选（${TASK_QUEUE_SELECTED.size}）` : "停止所选";
+  const entries = _taskQueueSelectedEntries();
+  const stoppableCnt = entries.filter(it => it.can_stop !== false).length;
+  const deletableCnt = entries.filter(it => it.can_delete !== false).length;
+  const stopBtn = $("queue-batch-stop");
+  if (stopBtn) {
+    stopBtn.disabled = stoppableCnt === 0;
+    stopBtn.lastChild.textContent = stoppableCnt ? `停止所选（${stoppableCnt}）` : "停止所选";
+  }
+  const delBtn = $("queue-batch-delete");
+  if (delBtn) {
+    delBtn.disabled = deletableCnt === 0;
+    delBtn.lastChild.textContent = deletableCnt ? `删除所选（${deletableCnt}）` : "删除所选";
+  }
+  const selectAll = $("queue-select-all");
+  if (selectAll) {
+    const inputs = [...document.querySelectorAll("#queue-table .queue-select:not(:disabled)")];
+    const checkedCnt = inputs.filter(el => el.checked).length;
+    selectAll.disabled = inputs.length === 0;
+    selectAll.checked = inputs.length > 0 && checkedCnt === inputs.length;
+    selectAll.indeterminate = checkedCnt > 0 && checkedCnt < inputs.length;
   }
 }
 function toggleTaskQueueItem(input) {
   const key = `${input.dataset.queueType}:${Number(input.dataset.taskId)}`;
-  if (input.checked) TASK_QUEUE_SELECTED.add(key); else TASK_QUEUE_SELECTED.delete(key);
+  if (input.checked) {
+    TASK_QUEUE_SELECTED.add(key);
+    const meta = TASK_QUEUE_PAGE_ITEMS.get(key);
+    if (meta) TASK_QUEUE_SELECTED_META.set(key, meta);
+  } else {
+    TASK_QUEUE_SELECTED.delete(key);
+    TASK_QUEUE_SELECTED_META.delete(key);
+  }
   updateTaskQueueSelection();
 }
 function toggleTaskQueuePage(checked) {
   document.querySelectorAll("#queue-table .queue-select:not(:disabled)").forEach(input => {
-    input.checked = checked; toggleTaskQueueItem(input);
+    input.checked = checked;
+    const key = `${input.dataset.queueType}:${Number(input.dataset.taskId)}`;
+    if (checked) {
+      TASK_QUEUE_SELECTED.add(key);
+      const meta = TASK_QUEUE_PAGE_ITEMS.get(key);
+      if (meta) TASK_QUEUE_SELECTED_META.set(key, meta);
+    } else {
+      TASK_QUEUE_SELECTED.delete(key);
+      TASK_QUEUE_SELECTED_META.delete(key);
+    }
   });
+  updateTaskQueueSelection();
+}
+async function stopSingleTaskQueueItem(queueType, id) {
+  const key = `${queueType}:${Number(id)}`;
+  const item = TASK_QUEUE_PAGE_ITEMS.get(key);
+  const isDl = queueType === "monitor_downloads" || queueType === "collection_downloads";
+  const msg = isDl
+    ? "将立即停止该下载任务并移出任务队列（保留作品元数据记录，不会删除已下载文件，可稍后重新下载）。"
+    : "将安全停止该任务。正在执行中的发布、评论或账号写操作不会被强制中断；若检测到已中断则转为结果待确认。";
+  if (!await uiConfirm({ title: "停止任务", message: msg, okText: "确认停止", danger: true })) return;
+  try {
+    const result = await api("/api/task-queue/batch-stop", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ items: [{ queue_type: queueType, id: Number(id) }] }),
+    });
+    TASK_QUEUE_SELECTED.delete(key);
+    TASK_QUEUE_SELECTED_META.delete(key);
+    if (result.stopped_count) {
+      toast(isDl ? "已停止下载并移出队列" : "任务已停止", "ok");
+    } else {
+      const reason = result.skipped?.[0]?.reason || "当前状态不支持停止";
+      toast(reason, "info");
+    }
+    updateTaskQueueSelection();
+    await refreshTaskQueue();
+    refreshTaskQueueBadge();
+  } catch (e) { toast("停止任务失败：" + e.message, "err"); }
+}
+async function deleteSingleTaskQueueItem(queueType, id) {
+  const key = `${queueType}:${Number(id)}`;
+  const item = TASK_QUEUE_PAGE_ITEMS.get(key);
+  const isDl = queueType === "monitor_downloads" || queueType === "collection_downloads";
+  const msg = isDl
+    ? `确认删除「${(item?.title || `任务 #${id}`).slice(0, 48)}」的下载任务与记录吗？正在进行的下载会先取消，不会删除本地磁盘文件。`
+    : queueType === "collections"
+      ? `确认删除该关键词采集任务（含其采集的作品与评论记录）吗？`
+      : "确认从任务队列删除该任务记录吗？已完成的发布/评论记录将自动归档以保留风控限额计数。";
+  if (!await uiConfirm({ title: "删除任务", message: msg, okText: "确认删除", danger: true })) return;
+  try {
+    const result = await api("/api/task-queue/batch-delete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        items: [{ queue_type: queueType, id: Number(id) }],
+        delete_download_records: true,
+      }),
+    });
+    TASK_QUEUE_SELECTED.delete(key);
+    TASK_QUEUE_SELECTED_META.delete(key);
+    if (result.deleted_count) {
+      toast("任务已删除", "ok");
+    } else {
+      const reason = result.skipped?.[0]?.reason || "该任务受保护，无法删除";
+      toast(reason, "info");
+    }
+    updateTaskQueueSelection();
+    await refreshTaskQueue();
+    refreshTaskQueueBadge();
+  } catch (e) { toast("删除任务失败：" + e.message, "err"); }
 }
 async function batchStopSelectedTasks() {
-  if (!TASK_QUEUE_SELECTED.size) return;
-  if (!await uiConfirm({ title: "批量停止任务", message: `将安全停止 ${TASK_QUEUE_SELECTED.size} 个所选任务。执行中的发布、评论和私信不会被强制中断。`, okText: "停止所选", danger: true })) return;
-  const items = [...TASK_QUEUE_SELECTED].map(value => {
-    const split = value.lastIndexOf(":");
-    return { queue_type: value.slice(0, split), id: Number(value.slice(split + 1)) };
-  });
+  const stoppable = _taskQueueSelectedEntries().filter(it => it.can_stop !== false);
+  if (!stoppable.length) return;
+  const dlCnt = stoppable.filter(it => it.queue_type === "monitor_downloads" || it.queue_type === "collection_downloads").length;
+  const msg = `将安全停止 ${stoppable.length} 个所选任务。`
+    + (dlCnt ? `其中 ${dlCnt} 个下载任务将取消下载并移出队列（保留作品元数据）。` : "")
+    + "执行中的发布、评论和私信不会被强制中断。";
+  if (!await uiConfirm({ title: "批量停止任务", message: msg, okText: "停止所选", danger: true })) return;
+  const items = stoppable.map(it => ({ queue_type: it.queue_type, id: Number(it.id) }));
   try {
     const result = await api("/api/task-queue/batch-stop", {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ items }),
     });
-    (result.stopped || []).forEach(item => TASK_QUEUE_SELECTED.delete(`${item.queue_type}:${item.id}`));
-    toast(`已停止 ${result.stopped_count || 0} 个任务${result.skipped_count ? `，跳过 ${result.skipped_count} 个执行中任务` : ""}`, result.skipped_count ? "info" : "ok");
+    (result.stopped || []).forEach(item => {
+      const k = `${item.queue_type}:${item.id}`;
+      TASK_QUEUE_SELECTED.delete(k);
+      TASK_QUEUE_SELECTED_META.delete(k);
+    });
+    toast(`已停止 ${result.stopped_count || 0} 个任务${result.skipped_count ? `，跳过 ${result.skipped_count} 个受保护任务` : ""}`, result.skipped_count ? "info" : "ok");
     updateTaskQueueSelection();
     await refreshTaskQueue();
+    refreshTaskQueueBadge();
   } catch (e) { toast("批量停止失败：" + e.message, "err"); }
+}
+async function batchDeleteSelectedTasks() {
+  const deletable = _taskQueueSelectedEntries().filter(it => it.can_delete !== false);
+  if (!deletable.length) return;
+  const dlCnt = deletable.filter(it => it.queue_type === "monitor_downloads" || it.queue_type === "collection_downloads").length;
+  const items = deletable.map(it => ({ queue_type: it.queue_type, id: Number(it.id) }));
+  let apiResult = null;
+  if (dlCnt > 0) {
+    const choice = await new Promise(resolve => {
+      _uiResolve = resolve; _uiCancelVal = null;
+      _uiGetVal = () => ({ delete_download_records: Boolean($("queue-batch-del-dl-rows")?.checked) });
+      $("ui-body").innerHTML = `
+        <div class="stack" style="gap:10px">
+          <div class="cleanup-scope-banner">
+            <span>即将处理已选的 <b>${fmtNum(deletable.length)} 条</b>任务</span>
+            <span>含 ${fmtNum(dlCnt)} 条下载任务</span>
+          </div>
+          <label class="cleanup-check-row" for="queue-batch-del-dl-rows">
+            <input type="checkbox" id="queue-batch-del-dl-rows" checked>
+            <span class="cleanup-check-copy">
+              <b>同时删除未下载的监控/采集作品记录</b>
+              <small>勾选：直接从数据库移除这些作品记录（不删除本地磁盘文件）；取消勾选：仅停止下载并移出任务队列，保留作品元数据，避免监控下次重复抓取。</small>
+            </span>
+          </label>
+          <div class="cleanup-guard-note">${ic("i-info")}<span>执行中的发布/评论/账号动作与待核对任务将自动跳过保护；已完成发布与评论会自动归档保限额。</span></div>
+        </div>`;
+      _uiOpen(`批量删除 ${deletable.length} 条任务`, "正在进行的下载会先取消，再执行清理。", {
+        okText: "确认删除", danger: true, icon: "i-trash", busyText: "删除中",
+        noticeText: "",
+        submit: async val => {
+          apiResult = await api("/api/task-queue/batch-delete", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ items, delete_download_records: val.delete_download_records }),
+          });
+          return true;
+        },
+      });
+    });
+    if (!choice || !apiResult) return;
+  } else {
+    if (!await uiConfirm({
+      title: `批量删除 ${deletable.length} 条任务`,
+      message: `确认清理所选的 ${deletable.length} 条任务吗？执行中写操作与待核对任务将自动跳过；已完成发布/评论记录会自动归档以保留风控计数。`,
+      okText: "确认删除", danger: true,
+    })) return;
+    try {
+      apiResult = await api("/api/task-queue/batch-delete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ items, delete_download_records: true }),
+      });
+    } catch (e) { toast("批量删除失败：" + e.message, "err"); return; }
+  }
+  (apiResult.deleted || []).forEach(item => {
+    const k = `${item.queue_type}:${item.id}`;
+    TASK_QUEUE_SELECTED.delete(k);
+    TASK_QUEUE_SELECTED_META.delete(k);
+  });
+  const okCnt = Number(apiResult.deleted_count || 0);
+  const skCnt = Number(apiResult.skipped_count || 0);
+  toast(
+    `已清理 ${fmtNum(okCnt)} 条任务${skCnt ? `，跳过 ${fmtNum(skCnt)} 条受保护任务` : ""}`,
+    skCnt && !okCnt ? "info" : "ok",
+    5000,
+  );
+  updateTaskQueueSelection();
+  await refreshTaskQueue();
+  refreshTaskQueueBadge();
+}
+async function openTaskQueueClearModal() {
+  const pf = taskQueuePlatform();
+  const qType = $("queue-type")?.value || "";
+  const pfLabel = pf === "all" ? "全部平台" : (PF_NAME[pf] || pf);
+  const qtLabels = {
+    "": "全部队列", collections: "关键词采集", publishes: "内容发布", comments: "自动评论",
+    actions: "账号动作", monitor_downloads: "监控下载", collection_downloads: "采集下载",
+  };
+  let stats = null;
+  try {
+    const params = new URLSearchParams({ platform: pf, queue_type: qType });
+    stats = await api("/api/task-queue/clear-stats?" + params.toString());
+  } catch (e) {
+    toast("读取队列统计失败：" + e.message, "err");
+    return;
+  }
+  if (!stats || !Number(stats.all || 0)) {
+    toast(`${pfLabel}（${qtLabels[qType] || "全部队列"}）当前没有可清理的任务`, "info");
+    return;
+  }
+  const scopes = [
+    {
+      value: "stuck",
+      title: "卡死 / 已中断任务（推荐）",
+      count: Number(stats.stuck || 0),
+      desc: "清理已无后台协程在跑的卡死下载、异常中断采集或失联任务，不影响正常执行中的任务。",
+    },
+    {
+      value: "active_downloads",
+      title: "全部排队 / 下载中任务",
+      count: Number(stats.active_downloads || 0),
+      desc: "一键停止并清空全部监控下载与采集下载排队/下载中任务。",
+      warn: Number(stats.active_downloads || 0) > Number(stats.stuck || 0),
+    },
+    {
+      value: "failed_canceled",
+      title: "失败与已取消任务",
+      count: Number(stats.failed_canceled || 0),
+      desc: "清理执行失败与已取消记录（保留含已采集作品/评论的采集任务成果）。",
+    },
+    {
+      value: "all",
+      title: "全部可清理任务（卡死 + 排队 + 下载 + 失败）",
+      count: Number(stats.all || 0),
+      desc: "一次性清空当前筛选范围内的所有可清理任务，自动跳过执行中写操作与待核对任务。",
+      warn: true,
+    },
+  ];
+  const defaultScope = (scopes.find(s => s.count > 0) || scopes[0]).value;
+  const hasAnyDownloads = Number(stats.download_counts?.all || 0) > 0;
+  let apiResult = null;
+  const confirmed = await new Promise(resolve => {
+    _uiResolve = resolve; _uiCancelVal = null;
+    _uiGetVal = () => {
+      const checked = $("ui-body").querySelector('input[name="queue-clear-scope"]:checked');
+      return {
+        scope: checked ? checked.value : defaultScope,
+        delete_download_records: Boolean($("queue-clear-delete-dl")?.checked),
+      };
+    };
+    $("ui-body").innerHTML = `
+      <div class="stack" style="gap:10px">
+        <div class="cleanup-scope-banner">
+          <span>清理范围：<b>${esc(pfLabel)} · ${esc(qtLabels[qType] || "全部队列")}</b></span>
+          <span>可清理共 <b>${fmtNum(stats.all)}</b> 条</span>
+        </div>
+        <div class="cleanup-scope-list" role="radiogroup" aria-label="选择任务队列清理范围">
+          ${scopes.map(s => `
+            <label class="cleanup-scope-opt${s.count === 0 ? " is-disabled" : ""}">
+              <input type="radio" name="queue-clear-scope" value="${esc(s.value)}"${s.value === defaultScope ? " checked" : ""}${s.count === 0 ? " disabled" : ""}>
+              <span class="cleanup-scope-copy">
+                <span class="cleanup-scope-head"><b>${esc(s.title)}</b><span class="cleanup-scope-count">${fmtNum(s.count)} 条</span></span>
+                <small${s.warn ? ' class="is-warn"' : ""}>${esc(s.desc)}</small>
+              </span>
+            </label>`).join("")}
+        </div>
+        ${hasAnyDownloads ? `<label class="cleanup-check-row" for="queue-clear-delete-dl">
+          <input type="checkbox" id="queue-clear-delete-dl">
+          <span class="cleanup-check-copy">
+            <b>同时彻底删除未下载的监控/采集作品记录</b>
+            <small>不勾选（推荐）：取消下载并移出任务队列，保留作品元数据以防下次监控重复抓取；勾选：直接删除这些未下载数据库记录（不会删除磁盘已有文件）。</small>
+          </span>
+        </label>` : ""}
+        ${stats.protected > 0 ? `<div class="cleanup-guard-note">${ic("i-info")}<span>已自动保护 <b>${fmtNum(stats.protected)} 条</b>执行中写操作或结果待核对任务，本次清理不会触碰。</span></div>` : ""}
+      </div>`;
+    _uiOpen("一键清理「任务队列」", "批量清理卡死、积压或失败的队列任务，列表与侧边栏角标将同步更新。", {
+      okText: "确认清理", danger: true, icon: "i-trash", busyText: "清理中",
+      noticeText: "",
+      submit: async val => {
+        apiResult = await api("/api/task-queue/clear", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            platform: pf,
+            queue_type: qType,
+            scope: val.scope,
+            delete_download_records: val.delete_download_records,
+          }),
+        });
+        return true;
+      },
+    });
+  });
+  if (!confirmed || !apiResult) return;
+  TASK_QUEUE_SELECTED.clear();
+  TASK_QUEUE_SELECTED_META.clear();
+  const cleared = Number(apiResult.cleared || 0);
+  const prot = Number(apiResult.skipped_protected || 0);
+  const unc = Number(apiResult.resolved_uncertain || 0);
+  toast(
+    `已清理 ${fmtNum(cleared)} 条任务${unc ? `（其中 ${fmtNum(unc)} 条中断写操作已转为待核对）` : ""}${prot ? `，已保护 ${fmtNum(prot)} 条受保护任务` : ""}`,
+    "ok",
+    5500,
+  );
+  updateTaskQueueSelection();
+  await refreshTaskQueue(true);
+  refreshTaskQueueBadge();
 }
 
 async function resolveTaskResult(queueType, id) {
@@ -1349,13 +1804,20 @@ function renderTaskQueuePager(data) {
   TASK_QUEUE_PAGE = Math.max(1, Number(data.page || 1));
   TASK_QUEUE_PAGE_SIZE = Math.max(1, Number(data.page_size || TASK_QUEUE_PAGE_SIZE));
   TASK_QUEUE_PAGES = Math.max(1, Number(data.pages || 1));
-  $("queue-page-info").textContent = `第 ${TASK_QUEUE_PAGE} / ${TASK_QUEUE_PAGES} 页 · 共 ${fmtNum(data.total || 0)} 条`;
-  $("queue-first").disabled = TASK_QUEUE_PAGE <= 1;
-  $("queue-prev").disabled = TASK_QUEUE_PAGE <= 1;
-  $("queue-next").disabled = TASK_QUEUE_PAGE >= TASK_QUEUE_PAGES;
-  $("queue-last").disabled = TASK_QUEUE_PAGE >= TASK_QUEUE_PAGES;
-  if ($("queue-page-size")) $("queue-page-size").value = String(TASK_QUEUE_PAGE_SIZE);
-  pager.hidden = Number(data.total || 0) <= TASK_QUEUE_PAGE_SIZE && TASK_QUEUE_PAGES <= 1;
+  const total = Number(data.total || 0);
+  if (typeof renderRichPager === "function") {
+    renderRichPager(pager, {
+      page: TASK_QUEUE_PAGE,
+      pages: TASK_QUEUE_PAGES,
+      total,
+      pageSize: TASK_QUEUE_PAGE_SIZE,
+      pageSizes: [10, 20, 50, 100],
+      unitLabel: "条",
+      ariaLabel: "任务队列分页导航",
+      onPage: p => goTaskQueuePage(p),
+      onPageSize: sz => setTaskQueuePageSize(sz),
+    });
+  }
 }
 
 function renderTaskQueueSummary(summary = {}) {
@@ -1366,6 +1828,11 @@ function renderTaskQueueSummary(summary = {}) {
   });
   const badge = $("tb-queue");
   if (badge) badge.textContent = fmtNum(Number(summary.active || 0));
+  const clearBtn = $("queue-clear-btn");
+  if (clearBtn) {
+    const stuckCnt = Number(summary.stuck || 0);
+    clearBtn.lastChild.textContent = stuckCnt > 0 ? `清理卡死（${fmtNum(stuckCnt)}）` : "一键清理";
+  }
   const selected = $("queue-state")?.value || "active";
   document.querySelectorAll("[data-queue-state]").forEach(button =>
     button.classList.toggle("active", button.dataset.queueState === selected));
@@ -1373,7 +1840,11 @@ function renderTaskQueueSummary(summary = {}) {
 
 async function refreshTaskQueue(resetPage = false) {
   const body = $("queue-table");
-  if (resetPage) TASK_QUEUE_PAGE = 1;
+  if (resetPage) {
+    TASK_QUEUE_PAGE = 1;
+    TASK_QUEUE_SELECTED.clear();
+    TASK_QUEUE_SELECTED_META.clear();
+  }
   if (!body) return;
   if (TASK_QUEUE_LOADING) { VIEW_REQUESTS.delete("task-queue"); TASK_QUEUE_REFRESH_PENDING = true; return; }
   const isCurrent = beginViewRequest("task-queue");
@@ -1390,16 +1861,22 @@ async function refreshTaskQueue(resetPage = false) {
   try {
     const data = await api("/api/task-queue?" + params.toString());
     if (!isCurrent()) return;
+    TASK_QUEUE_PAGE_ITEMS = new Map();
+    for (const it of (data.items || [])) {
+      const k = `${it.queue_type}:${Number(it.id)}`;
+      TASK_QUEUE_PAGE_ITEMS.set(k, it);
+      if (TASK_QUEUE_SELECTED.has(k)) TASK_QUEUE_SELECTED_META.set(k, it);
+    }
     const html = data.items?.length
       ? data.items.map(taskQueueRow).join("")
-      : empty(9, "当前筛选范围内没有任务", "i-inbox", GLOBAL_MODE ? "切换状态或平台范围后再查看" : "切换任务状态或队列类型后再查看");
+      : empty(6, "当前筛选范围内没有任务", "i-inbox", GLOBAL_MODE ? "切换状态或平台范围后再查看" : "切换任务状态或队列类型后再查看");
     setHtmlIfChanged(body, html);
     updateTaskQueueSelection();
     renderTaskQueueSummary(data.summary || {});
     renderTaskQueuePager(data);
   } catch (e) {
     if (!isCurrent()) return;
-    setHtmlIfChanged(body, empty(9, "任务队列加载失败", "i-info", e.message || "请稍后重试"));
+    setHtmlIfChanged(body, empty(6, "任务队列加载失败", "i-info", e.message || "请稍后重试"));
     if (CURRENT_TAB === "queue") toast("任务队列加载失败：" + e.message, "err");
   } finally {
     TASK_QUEUE_LOADING = false;
@@ -1411,13 +1888,111 @@ async function refreshTaskQueue(resetPage = false) {
   }
 }
 
-async function refreshTaskQueueBadge() {
+let NAV_BADGES_ENDPOINT_MISSING = false;
+function applyNavBadges(counts = {}) {
+  const map = {
+    accounts: "tb-acc",
+    feed: "tb-feed",
+    monitors: "tb-mon",
+    collections: "tb-col",
+    watches: "tb-watch",
+    danmaku: "tb-danmaku",
+    growth: "tb-growth",
+    publish: "tb-pub",
+    autocomment: "tb-ac",
+    queue: "tb-queue",
+    risk: "tb-risk",
+  };
+  for (const [key, id] of Object.entries(map)) {
+    if (!(key in counts)) continue;
+    const el = $(id);
+    if (!el) continue;
+    const n = Number(counts[key] || 0);
+    el.textContent = key === "queue" ? fmtNum(n) : String(n);
+  }
+}
+
+async function _fetchQuietJson(url) {
+  try {
+    const r = await apiFetch(url);
+    if (!r.ok) return null;
+    return await r.json();
+  } catch (_) {
+    return null;
+  }
+}
+
+async function refreshNavBadges({ quiet = true } = {}) {
+  const scope = GLOBAL_MODE ? "all" : PLATFORM;
+  const isCurrent = beginViewRequest("nav-badges", () => String(GLOBAL_MODE));
+  if (!NAV_BADGES_ENDPOINT_MISSING) {
+    try {
+      const r = await apiFetch("/api/nav-badges?platform=" + encodeURIComponent(scope));
+      if (r.ok) {
+        const data = await r.json();
+        if (!isCurrent()) return;
+        applyNavBadges(data || {});
+        return;
+      }
+      if (r.status === 404) {
+        NAV_BADGES_ENDPOINT_MISSING = true;
+      } else {
+        return;
+      }
+    } catch (_) {
+      return;
+    }
+  }
+  // 兼容未重启旧后端时的降级汇总：静默并行拉取现有轻量接口，确保首屏与切平台角标即时显示。
+  const isGlobal = scope === "all";
+  const pfQs = isGlobal ? "" : ("?platform=" + encodeURIComponent(scope));
+  const [feedSum, growthRes, riskSum, queueSum, pubRows, monRows, colRows, watchRows, dmRows, acRows] =
+    await Promise.all([
+      _fetchQuietJson("/api/feed-tasks/summary" + pfQs),
+      _fetchQuietJson("/api/growth-watches" + pfQs),
+      _fetchQuietJson("/api/risk-control/summary" + pfQs),
+      _fetchQuietJson("/api/task-queue/summary?platform=" + encodeURIComponent(scope)),
+      _fetchQuietJson("/api/publish" + (isGlobal ? "" : ("?platform=" + encodeURIComponent(pfHasPublish(scope) ? scope : "xhs")))),
+      isGlobal ? Promise.resolve(null) : _fetchQuietJson("/api/monitors" + pfQs),
+      isGlobal ? Promise.resolve(null) : _fetchQuietJson("/api/collections" + pfQs),
+      isGlobal ? Promise.resolve(null) : _fetchQuietJson("/api/comment-watches" + pfQs),
+      (!isGlobal && ["douyin", "bilibili"].includes(scope)) ? _fetchQuietJson("/api/danmaku-watches" + pfQs) : Promise.resolve([]),
+      isGlobal ? Promise.resolve(null) : _fetchQuietJson("/api/comment-rules" + pfQs),
+    ]);
+  if (!isCurrent()) return;
+  const counts = {};
+  if (feedSum) counts.feed = Number(feedSum.task_active || feedSum.task_total || 0);
+  if (growthRes) counts.growth = Number(growthRes.kpi?.active_watches || growthRes.kpi?.total_watches || 0);
+  if (riskSum) counts.risk = Number(riskSum.abnormal || 0);
+  if (queueSum) counts.queue = Number(queueSum.summary?.active || 0);
+  if (Array.isArray(pubRows)) counts.publish = pubRows.length;
+  if (!isGlobal) {
+    if (Array.isArray(monRows)) counts.monitors = monRows.length;
+    if (Array.isArray(colRows)) {
+      const scopedCols = colRows.filter(j => j.platform === scope);
+      const activeCols = scopedCols.filter(j => ["pending", "running"].includes(j.status)).length;
+      counts.collections = activeCols || scopedCols.length;
+    }
+    if (Array.isArray(watchRows)) counts.watches = watchRows.length;
+    counts.danmaku = Array.isArray(dmRows) ? dmRows.length : 0;
+    if (Array.isArray(acRows)) counts.autocomment = acRows.length;
+  } else {
+    counts.monitors = 0;
+    counts.collections = 0;
+    counts.watches = 0;
+    counts.danmaku = 0;
+    counts.autocomment = 0;
+  }
+  applyNavBadges(counts);
+}
+
+async function refreshTaskQueueBadge({ quiet = true } = {}) {
   if (TASK_QUEUE_BADGE_LOADING || CURRENT_TAB === "queue") return;
   const isCurrent = beginViewRequest("task-queue-badge");
   TASK_QUEUE_BADGE_LOADING = true;
   try {
     const params = new URLSearchParams({ platform: GLOBAL_MODE ? "all" : PLATFORM });
-    const data = await api("/api/task-queue/summary?" + params.toString());
+    const data = await api("/api/task-queue/summary?" + params.toString(), quiet ? { quiet: true } : undefined);
     if (!isCurrent() || CURRENT_TAB === "queue") return;
     globalThis.CreatorHubWorkbench?.queueSummary?.(data.summary || {});
     const badge = $("tb-queue");
@@ -1447,9 +2022,18 @@ function setTaskQueuePageSize(value) {
   refreshTaskQueue(true);
 }
 
-function openTaskQueueSource(tab) {
+async function openTaskQueueSource(tab, id, platform) {
   if (!PAGE_META[tab]) return;
+  if (tab === "publish") return openPublishRecords(id, platform);
+  if (SINGLE_PF_ONLY_TABS.includes(tab) && platform && (GLOBAL_MODE || PLATFORM !== platform)) switchPlatform(platform);
   switchTab(tab, true);
+  if (tab === "collections" && id) {
+    await refreshCollections();
+    if (CURRENT_TAB === tab && PLATFORM === platform && COLLECTION_JOBS.some(j => j.id === id)) {
+      await openCollectionResults(id);
+    }
+  }
+  if (tab === "monitors") globalThis.CreatorHubWorkbench?.showSection?.("monitors", "records");
 }
 
 function esc(s) { return (s || "").toString().replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
@@ -1477,7 +2061,7 @@ async function loop() {
   const editing = focused && focused.matches("input, textarea, select, .cs-trg, .dt-trg, [contenteditable='true']");
   const refreshers = {
     overview: [refreshOverviewSummary, refreshOverviewChart],
-    accounts: [refreshAccounts],
+    accounts: [() => refreshAccounts({ quiet: true })],
     monitors: [refreshMonitors, refreshContents],
     comments: [refreshWatches, refreshComments],
     danmaku: [refreshDanmakuWatches, refreshDanmaku],
@@ -1488,8 +2072,9 @@ async function loop() {
     queue: [refreshTaskQueue],
     hub: [refreshHubSummary],
   };
-  const jobs = editing ? [] : (refreshers[tab] || []);
-  if (tab !== "queue") jobs.push(refreshTaskQueueBadge);
+  const jobs = editing ? [] : [...(refreshers[tab] || [])];
+  if (tab !== "queue") jobs.push(() => refreshTaskQueueBadge({ quiet: true }));
+  if (!NAV_BADGES_ENDPOINT_MISSING) jobs.push(() => refreshNavBadges({ quiet: true }));
   try {
     const results = await Promise.allSettled(jobs.map(fn => Promise.resolve().then(() => fn())));
     const failed = _apiFailures > failuresBefore || results.some(result => result.status === "rejected");
@@ -1524,15 +2109,11 @@ GLOBAL_MODE = (() => { try { const g = localStorage.getItem("dym-global"); retur
 if ($("queue-platform") && GLOBAL_MODE) $("queue-platform").value = "all";
 
 // restore last-selected section (default: 总览);旧版四个独立页已并入「账号管理」
-const VALID_TABS = ["overview", "media-hub", "remix-studio", "accounts", "risk-control", "queue", "collections", "monitors", "comments", "danmaku", "hub", "tiktok-tools", "youtube-tools", "publish", "autocomment", "share-download", "notifications", "settings"];
+const VALID_TABS = ["overview", "agent", "media-hub", "remix-studio", "accounts", "risk-control", "queue", "feed-collections", "collections", "monitors", "comments", "danmaku", "hub", "growth-monitor", "tiktok-tools", "youtube-tools", "publish", "autocomment", "share-download", "notifications", "settings"];
 const LEGACY_HUB_TABS = ["myworks", "following", "fans", "dm"];
 switchTab((() => {
   try {
     const hashTab = decodeURIComponent(location.hash.replace(/^#/, ""));
-    if (hashTab === "agent" || (!hashTab && localStorage.getItem("dym-tab") === "agent")) {
-      window.CreatorHubOpenAssistant = true;
-      return "overview";
-    }
     const candidate = VALID_TABS.includes(hashTab)
       ? hashTab
       : (() => {
@@ -1549,9 +2130,15 @@ applyPlatformUI();
 updateTaskQueuePlatformLabel();
 
 setupMonitorInterval("t-interval", 300);
+for (const id of ["col-keywords", "t-url"]) {
+  const fields = $(id).closest(".stack");
+  fields.addEventListener("input", updateTaskSummary);
+  fields.addEventListener("change", updateTaskSummary);
+}
+updateTaskSummary();
 setupMonitorInterval("w-interval", 600);
 setupMonitorInterval("d-w-interval", 0, true);
-onTypeChange(); bindPubFilePicker(); onPubType(); populateWatchAccount(); applyDanmakuForm(); resetAcReviewDefaultForPlatform(PLATFORM); onAcMode(); loadSettings(); refreshAccounts(); refreshBrowserRuntimes(); refreshProxies(); refreshChannels(); window.CreatorHubProgress?.start?.(); loop();
+onTypeChange(); bindPubFilePicker(); onPubType(); populateWatchAccount(); applyDanmakuForm(); resetAcReviewDefaultForPlatform(PLATFORM); onAcMode(); if (CURRENT_TAB !== "settings") loadSettings({ full: false, quiet: true }); refreshAccounts({ quiet: true }); refreshNavBadges({ quiet: true }); window.CreatorHubProgress?.start?.(); if (CURRENT_TAB === "accounts") { refreshTaskQueueBadge({ quiet: true }); POLL_TIMER = setTimeout(loop, POLL_DELAY); } else { loop(); }
 enhanceAllSelects();   // 把所有原生 <select> 升级为美化下拉
 if (typeof syncShareHistoryPlatformControl === "function") syncShareHistoryPlatformControl();
 enhanceAllMetaControls(); // 分组/标签：当前平台词库下拉，可搜索并新增
@@ -1569,11 +2156,6 @@ controlEnhancer.observe(document.body, { childList: true, subtree: true });
 // shell 交互：浏览器前进/后退、平台键盘切换、长页面返回顶部。
 window.addEventListener("hashchange", () => {
   const tab = decodeURIComponent(location.hash.replace(/^#/, ""));
-  if (tab === "agent") {
-    history.replaceState(null, "", "#" + CURRENT_TAB);
-    window.dispatchEvent(new Event("creatorhub:assistant:open"));
-    return;
-  }
   if (VALID_TABS.includes(tab) && tab !== CURRENT_TAB) {
     switchTab(tab);
     globalThis.CreatorHubWorkbench?.restoreScroll?.();
@@ -1633,6 +2215,7 @@ function launchPlatformLogin(pf, mode = "main") {
 
 // Narrow bridge for React islands; business mutations remain in their original handlers.
 window.CreatorHubBridge = {
+  parseCollectionKeywords, taskSummary, monitorIntervalText, homeIntervals: HOME_INTERVALS,
   selectPlatform: switchPlatform,
   getContext: () => ({ tab: CURRENT_TAB, platform: PLATFORM, scope: GLOBAL_MODE ? "all" : PLATFORM, globalMode: GLOBAL_MODE }),
   getAgentContext() {
@@ -1642,6 +2225,7 @@ window.CreatorHubBridge = {
       task: job ? { task_type: "collections", id: job.id, platform: job.platform, status: job.status } : null };
   },
   navigate: switchTab,
+  openPublishRecords,
   openAccount: openAccountHub,
   openAggregatedDm,
   launchPlatformLogin,
@@ -1671,6 +2255,7 @@ window.CreatorHubBridge = {
   async retry() {
     const refreshers = {
       overview: [refreshOverviewSummary, refreshOverviewChart, refreshTaskQueueBadge, () => window.dispatchEvent(new Event("creatorhub:matrix:refresh"))],
+      agent: [() => window.dispatchEvent(new Event("creatorhub:assistant:refresh"))],
       "media-hub": [() => window.dispatchEvent(new Event("creatorhub:matrix:refresh"))],
       "remix-studio": [() => window.dispatchEvent(new Event("creatorhub:remix:refresh"))],
       accounts: [refreshAccounts, refreshBrowserRuntimes, refreshProxies, () => window.dispatchEvent(new Event("creatorhub:matrix:refresh"))],
@@ -1678,8 +2263,10 @@ window.CreatorHubBridge = {
       danmaku: [refreshDanmakuWatches, refreshDanmaku], collections: [refreshCollections],
       queue: [refreshTaskQueue], publish: [refreshPublish, () => window.dispatchEvent(new Event("creatorhub:matrix:refresh"))],
       autocomment: [refreshCommentRules, refreshCommentTasks],
-      notifications: [refreshChannels, refreshWebhooks], settings: [loadSettings],
+      notifications: [refreshChannels, refreshNotificationHistory, refreshWebhooks], settings: [loadSettings],
       "risk-control": [refreshRiskCenter], hub: [refreshHubSummary, refreshHubPanel, () => window.dispatchEvent(new Event("creatorhub:matrix:refresh"))],
+      "growth-monitor": [() => window.dispatchEvent(new Event("creatorhub:growth:refresh"))],
+      "feed-collections": [() => window.dispatchEvent(new Event("creatorhub:feed:refresh"))],
       "share-download": [refreshShareHistory],
     };
     await Promise.allSettled((refreshers[CURRENT_TAB] || []).map(fn => Promise.resolve().then(() => fn())));

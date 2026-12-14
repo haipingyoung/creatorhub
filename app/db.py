@@ -1,15 +1,56 @@
 """数据库初始化与会话。含 SQLite 轻量自动迁移(为已有表补缺失列)。"""
 from __future__ import annotations
 
+from itertools import chain
+import logging
+
 from sqlalchemy import event, func, inspect, select, text
 from sqlmodel import SQLModel, Session, create_engine
 
 from .models import (AccountIdReservation, DouyinAccount, ContentRecord,
                      MonitorIdReservation, MonitorTarget, CommentWatch,
                      CommentRecord, CommentWatchIdReservation, DanmakuWatch,
-                     DanmakuRecord, DanmakuWatchIdReservation)
+                     DanmakuRecord, DanmakuWatchIdReservation,
+                     GrowthWatchIdReservation, WorkGrowthWatch,
+                     WorkMetricSnapshot, FeedTaskIdReservation,
+                     FeedCollectionTask, FeedDiscovery)
 
 _engine = None
+
+
+@event.listens_for(Session, "after_flush")
+def _track_account_changes(session, _context):
+    """只记录影响选择器的变化；不在刷新统计数字时反复通知所有窗口。"""
+    for account in chain(session.new, session.dirty, session.deleted):
+        if not isinstance(account, DouyinAccount):
+            continue
+        fields = inspect(account).attrs
+        if (account in session.new or account in session.deleted or
+                any(fields[name].history.has_changes() for name in (
+                    "status", "account_role", "login_revision", "alias", "nickname",
+                    "xhs_read_expired", "xhs_creator_expired",
+                    "group_name", "storage_state", "creator_storage_state", "cookie"))):
+            session.info.setdefault("changed_accounts", set()).add(account.id)
+
+
+@event.listens_for(Session, "after_commit")
+def _broadcast_account_changes(session):
+    if session.in_nested_transaction():
+        return
+    ids = session.info.pop("changed_accounts", None)
+    if ids:
+        # 仅发送失效通知，客户端重新读取已提交的权限与状态，不广播凭据。
+        try:
+            from app.progress_hub import progress_hub
+            progress_hub.emit_event("matrix.account_updated", {"action": "sync", "account_ids": list(ids)})
+        except Exception:
+            logging.getLogger(__name__).exception("账号已提交，刷新通知发送失败")
+
+
+@event.listens_for(Session, "after_rollback")
+def _discard_account_changes(session):
+    if not session.in_nested_transaction():
+        session.info.pop("changed_accounts", None)
 
 
 @event.listens_for(DouyinAccount, "before_insert")
@@ -44,6 +85,7 @@ def _reserve_monitor_id(_mapper, connection, target):
 _WATCH_ID_TABLES = {
     CommentWatch: (CommentRecord, CommentWatchIdReservation),
     DanmakuWatch: (DanmakuRecord, DanmakuWatchIdReservation),
+    WorkGrowthWatch: (WorkMetricSnapshot, GrowthWatchIdReservation),
 }
 
 
@@ -57,6 +99,7 @@ def _reserve_watch_watermark(connection, model):
 
 @event.listens_for(CommentWatch, "before_insert")
 @event.listens_for(DanmakuWatch, "before_insert")
+@event.listens_for(WorkGrowthWatch, "before_insert")
 def _reserve_watch_id(mapper, connection, watch):
     table = _WATCH_ID_TABLES[mapper.class_][1].__table__
     if watch.id is None:
@@ -65,6 +108,31 @@ def _reserve_watch_id(mapper, connection, watch):
         watch.id = int(result.inserted_primary_key[0])
     else:
         connection.execute(table.insert().prefix_with("OR IGNORE").values(id=watch.id))
+
+
+@event.listens_for(FeedCollectionTask, "before_insert")
+def _reserve_feed_task_id(_mapper, connection, task):
+    table = FeedTaskIdReservation.__table__
+    if task.id is None:
+        highest = max(int(connection.execute(select(func.max(column))).scalar() or 0)
+                      for column in (FeedCollectionTask.id, FeedDiscovery.task_id))
+        if highest > 0:
+            connection.execute(table.insert().prefix_with("OR IGNORE").values(id=highest))
+        result = connection.execute(table.insert().values())
+        task.id = int(result.inserted_primary_key[0])
+    else:
+        connection.execute(table.insert().prefix_with("OR IGNORE").values(id=task.id))
+
+
+def _seed_feed_task_id_watermark(engine):
+    with engine.begin() as connection:
+        if connection.execute(select(FeedTaskIdReservation.id).limit(1)).first() is not None:
+            return
+        highest = max(int(connection.execute(select(func.max(column))).scalar() or 0)
+                      for column in (FeedCollectionTask.id, FeedDiscovery.task_id))
+        if highest > 0:
+            connection.execute(FeedTaskIdReservation.__table__.insert()
+                               .prefix_with("OR IGNORE").values(id=highest))
 
 
 def _seed_watch_id_watermarks(engine):
@@ -201,6 +269,7 @@ def init_db(db_path: str):
     _seed_account_id_watermark(_engine)
     _seed_monitor_id_watermark(_engine)
     _seed_watch_id_watermarks(_engine)
+    _seed_feed_task_id_watermark(_engine)
     return _engine
 
 

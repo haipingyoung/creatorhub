@@ -8,8 +8,10 @@ function findAnyAccount(id) {
 let BROWSER_RUNTIMES = [];
 let BROWSER_RUNTIME_ROOT = "";
 let MONITORS = [], WATCHES = [], CONTENTS = [];
-let COLLECTION_JOBS = [], COLLECTION_JOB_ID = 0, COLLECTION_PAGE = 1;
-let COLLECTION_COMMENT_CONTENT_ID = 0, COLLECTION_COMMENT_PAGE = 1;
+let COLLECTION_JOBS = [], COLLECTION_JOB_ID = 0, COLLECTION_PAGE = 1, COLLECTION_PAGE_SIZE = 20;
+let COLLECTION_COMMENT_CONTENT_ID = 0, COLLECTION_COMMENT_PAGE = 1, COLLECTION_COMMENT_PAGE_SIZE = 20;
+let COLLECTION_COMMENT_TOTAL = 0, COLLECTION_COMMENT_PAGES = 1, COLLECTION_COMMENT_PLATFORM = "";
+let COLLECTION_COMMENT_WORK = null, COLLECTION_COMMENT_WORK_EXPANDED = false;
 let COLLECTION_COMMENT_TIMER = null, COLLECTION_COMMENT_REQUEST = 0;
 let DANMAKU_WATCHES = [];
 let CHANNELS = [], PUBLISH_TASKS = [], WEBHOOKS = [], WEBHOOK_EDIT_ID = 0;
@@ -547,25 +549,64 @@ function waitForAccountPaint(isCurrent) {
     window.addEventListener("hashchange", finish); finish();
   });
 }
-async function refreshAccounts() {
-  const isCurrent = beginViewRequest("accounts");
+let accountSyncTimer = null, lastAccountSync = 0;
+function scheduleAccountSync() {
+  if (document.hidden || accountSyncTimer) return;
+  accountSyncTimer = setTimeout(() => {
+    accountSyncTimer = null;
+    if (!document.hidden) refreshAccounts({ quiet: true });
+  }, 450);
+}
+window.addEventListener("creatorhub:sse:matrix.account_updated", scheduleAccountSync);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && CURRENT_TAB !== "accounts") scheduleAccountSync();
+});
+// 事件流重连后补读离线期间错过的状态；断网轮询快照无需每次都拉账号。
+window.addEventListener("creatorhub:progress:update", e => {
+  if (e.detail?.kind === "snapshot" && Date.now() - lastAccountSync > 30000) scheduleAccountSync();
+});
+function accountSignatures(rows) {
+  return new Map(rows.map(a => [a.id, JSON.stringify([
+    a.platform, a.status, a.login_revision, a.account_role, a.has_read_login, a.has_publish_session,
+    a.has_monitor_session, a.alias, a.nickname, a.group_name,
+  ])]));
+}
+async function refreshAccounts({ quiet = false } = {}) {
+  const isCurrent = beginViewRequest("accounts", () => GLOBAL_MODE);
   let allAccs, workbench = [];
   const scopePf = GLOBAL_MODE ? "" : PLATFORM;
+  const reqOpts = quiet ? { quiet: true } : undefined;
   try {
     [allAccs, workbench] = await Promise.all([
-      api("/api/accounts"),
-      api("/api/accounts/workbench" + (scopePf ? "?platform=" + scopePf : "")).catch(() => []),
+      api("/api/accounts", reqOpts),
+      api("/api/accounts/workbench" + (scopePf ? "?platform=" + scopePf : ""), reqOpts).catch(() => []),
     ]);
   }
   catch (e) {
     if (isCurrent() && !$("acc-table").querySelector("[data-account-id]")) $("acc-table").querySelector("tbody").innerHTML = empty(3, "账号暂未加载", "i-info", "检查连接后，点击页面右上角刷新。");
     return;
   }
-  if (!isCurrent()) return;
+  if (!isCurrent() || !Array.isArray(allAccs)) return;
+  const previous = accountSignatures(ALL_ACCOUNTS);
+  const next = accountSignatures(allAccs);
+  const changed = [...new Set([...previous.keys(), ...next.keys()])].filter(id => previous.get(id) !== next.get(id));
+  const notify = lastAccountSync && changed.length;
+  lastAccountSync = Date.now();
+  ALL_ACCOUNTS = allAccs;
+  ACCOUNTS = ALL_ACCOUNTS.filter(a => a.platform === PLATFORM);
+  if (notify) {
+    window.dispatchEvent(new CustomEvent("creatorhub:accounts-changed", { detail: { ids: changed } }));
+    if (CURRENT_TAB === "queue") refreshTaskQueue();
+  }
+  // 弹层内也要立即移除失效账号；只更新选择器，不重置用户已填写的表单。
+  populateAccountSelect();
+  populateCollectionAccount();
+  populateWatchAccount();
+  populateDanmakuAccount();
+  populatePubAcc();
+  populateAcAccount();
   await waitForAccountPaint(isCurrent);
   if (!isCurrent()) return;
-  ALL_ACCOUNTS = Array.isArray(allAccs) ? allAccs : [];
-  ACCOUNTS = ALL_ACCOUNTS.filter(a => a.platform === PLATFORM);
   const accs = GLOBAL_MODE ? ALL_ACCOUNTS : ACCOUNTS;
   const accountWork = new Map((workbench || []).map(value => [Number(value.account_id), value]));
   $("stat-acc").textContent = accs.length;
@@ -630,7 +671,16 @@ async function refreshAccounts() {
     const proxyWarnDetail = pxWarnings.length
       ? `<div class="ic-text" style="font-size:11px;margin-top:3px;color:var(--warn)">${ic("i-info")}${esc(pxWarnTitle)}</div>`
       : "";
-    const proxyLine = a.has_proxy
+    const isAdsPower = a.browser_backend === "adspower";
+    const adsShortId = typeof adspowerShortId === "function"
+      ? adspowerShortId(a.external_profile_id)
+      : String(a.external_profile_id || "");
+    const adsDisplayName = (a.external_profile_name && a.external_profile_name !== a.external_profile_id)
+      ? a.external_profile_name
+      : (adsShortId || "已绑定");
+    const proxyLine = isAdsPower
+      ? `<div class="mut" style="font-size:11px;margin-top:2px">网络与代理 <span class="pill active">AdsPower 环境托管</span>（${esc(adsDisplayName)}）</div>`
+      : a.has_proxy
       ? `<div class="mut" style="font-size:11px;margin-top:2px">代理 <code>${esc(a.proxy)}</code> <span class="pill ${pxCls}">${pxText[a.proxy_status] || a.proxy_status}</span> ${sharedBadge}</div>${proxyWarnDetail}`
       : `<div class="ic-text" style="font-size:11px;margin-top:2px;color:var(--warn)">${ic("i-info")}${esc(pxWarnTitle || "未配置代理（当前走本机直连；不拦截任务，同平台多账号建议配置独立代理防关联）")}</div>`;
     const browserLine = a.environment
@@ -638,15 +688,19 @@ async function refreshAccounts() {
       : "";
     const fingerprintPlace = [a.fingerprint_country, a.fingerprint_region, a.fingerprint_city]
       .filter(Boolean).join(" · ");
-    const fingerprintLine = a.fingerprint_ip
+    const fingerprintLine = isAdsPower
+      ? `<div class="mut" style="font-size:11px;margin-top:2px">指纹与 WebRTC <span class="pill active">AdsPower 内核托管</span> · ID <code title="${esc(a.external_profile_id || "")}">${esc(adsShortId || "-")}</code></div>`
+      : a.fingerprint_ip
       ? `<div class="mut" style="font-size:11px;margin-top:2px">指纹 ${esc(a.fingerprint_id || "-")} · IP ${esc(a.fingerprint_ip)} · ${esc(fingerprintPlace || a.fingerprint_timezone || "未知地区")}${a.exit_ip && !a.fingerprint_ip_matches_exit ? ' <span class="pill invalid">与当前出口不一致</span>' : ""}</div>`
       : `<div class="mut" style="font-size:11px;margin-top:2px">指纹尚未按出口 IP 生成</div>`;
-    const isolationLine = a.profile_isolated
+    const isolationLine = isAdsPower
+      ? `<div class="mut" style="font-size:11px;margin-top:2px">环境隔离 <span class="pill active" title="${esc(a.external_profile_id || "")}">AdsPower 独立环境 ${esc(adsDisplayName)}</span></div>`
+      : a.profile_isolated
       ? `<div class="mut" style="font-size:11px;margin-top:2px">环境隔离 <span class="pill active">独立 Profile ${esc(a.profile_isolation_id || "")}</span></div>`
       : `<div class="ic-text" style="font-size:11px;margin-top:2px;color:var(--danger)">${ic("i-info")}环境隔离异常：Profile 与其他账号重复或尚未分配</div>`;
     const environmentCheck = a.environment_check;
     const checkLine = environmentCheck && environmentCheck.enabled
-      ? `<div class="mut" style="font-size:11px;margin-top:2px">环境体检 <span class="pill ${environmentCheck.required ? "pending" : "active"}">${environmentCheck.required ? "待打开" : "已提示"}</span>${environmentCheck.last_opened_at ? ` · ${new Date(environmentCheck.last_opened_at).toLocaleString()}` : " · 新环境首次启动自动打开"}</div>`
+      ? `<div class="mut" style="font-size:11px;margin-top:2px">环境体检 <span class="pill ${environmentCheck.required ? "pending" : "active"}">${environmentCheck.required ? "待打开" : (isAdsPower ? "可手动体检" : "已提示")}</span>${environmentCheck.last_opened_at ? ` · ${new Date(environmentCheck.last_opened_at).toLocaleString()}` : (isAdsPower ? " · 支持随时打开 BrowserScan 自检" : " · 新环境首次启动自动打开")}</div>`
       : "";
     const reloginButton = isXhs && !a.has_read_login
       ? `<button class="sm warning-action" onclick="relogin(${a.id},'read')">补读取登录</button>`
@@ -664,7 +718,7 @@ async function refreshAccounts() {
           <div>
             <button type="button" class="wb-account-name" data-account-detail="${a.id}" aria-haspopup="dialog">${esc(a.nickname || "未命名账号")}${ic("i-next")}</button>
             <div class="wb-account-meta">${idline || `账号 #${a.id}`} · ${a.monitor_count || 0} 个监控</div>
-            <div class="wb-account-pills">${pill}${!a.has_proxy ? directPill : `<span class="pill ${pxCls}">${pxText[a.proxy_status] || "代理状态未知"}</span>${sharedBadge}`}</div>
+            <div class="wb-account-pills">${pill}${isAdsPower ? `<span class="pill active" title="网络与硬件指纹由 AdsPower 独立环境托管（ID: ${esc(a.external_profile_id || "-")}）">AdsPower · ${esc(adsDisplayName)}</span>` : (!a.has_proxy ? directPill : `<span class="pill ${pxCls}">${pxText[a.proxy_status] || "代理状态未知"}</span>${sharedBadge}`)}</div>
           </div>
         </div>
         <div data-account-info hidden><div class="wb-inspector-block"><h3>账号资料</h3><p>${idline}</p><p>${esc(detail)}</p></div>
@@ -693,14 +747,8 @@ async function refreshAccounts() {
   }).join("") || empty(3, "还没有账号", "i-user", "用上方按钮扫码登录,或粘贴 Cookie 添加一个账号");
   globalThis.CreatorHubWorkbench?.accountsUpdated?.();
   if ($("tb-acc")) $("tb-acc").textContent = accs.length;
-  populateAccountSelect();
   if (typeof applyWatchForm === "function") applyWatchForm(false);
-  else populateWatchAccount();
-  populateCollectionAccount();
   if (["douyin", "bilibili"].includes(PLATFORM)) applyDanmakuForm(false);
-  else populateDanmakuAccount();
-  populatePubAcc();
-  populateAcAccount();
   populateHubAccounts();
   populateTikTokAccounts();
   populateYouTubeToolsAccounts();

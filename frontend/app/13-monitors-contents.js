@@ -2,27 +2,31 @@
 async function addMonitor() {
   const btn = evtBtn() || document.querySelector('button[onclick="addMonitor()"]');
   if (btn?.disabled) return;
-  await withBusy(btn, "识别中", async () => {
-  const normalizedTarget = await normalizeMonitorTarget(null, { quiet: true, toastErrors: true });
-  if (normalizedTarget === null) return;
-  const url_or_secuid = $("t-url").value.trim();
-  if (!url_or_secuid) { toast("请输入创作者主页链接 / 短链 / ID", "err"); return; }
-  if (MONITOR_ACCOUNT_REQUIRED.includes(PLATFORM) && !$("t-acc").value) {
-    const platformName = PF_NAME[PLATFORM] || "当前平台";
-    const available = ACCOUNTS.filter(a => a.status === "active" && (a.has_storage || a.has_creator));
-    if (!available.length) { toast(`请先在「账号矩阵」里完成${platformName}登录`, "err"); switchTab("accounts"); return; }
-    toast(`${platformName}主页作品监控必须选择一个已登录账号`, "err"); return;
+  if (!$("t-url").value.trim()) { toast("请输入创作者主页链接 / 短链 / ID", "err"); $("t-url").focus(); return; }
+  const platform = PLATFORM;
+  const account = $("t-acc").value;
+  if (MONITOR_ACCOUNT_REQUIRED.includes(platform) && !account) {
+    toast($("t-acc").options.length > 1 ? "请选择监控账号" : "请先在账号矩阵登录" + PF_NAME[platform] + "账号", "err");
+    return;
   }
-  const downloadMode = $("t-download").value;
-  $("add-msg").textContent = "解析中…";
-  await withBusy(btn, "解析中", async () => {
+  let interval;
+  try { interval = monitorIntervalSeconds("t-interval"); }
+  catch (error) { toast(error.message, "err"); return; }
+  const invalid = checkTaskNumbers(["t-recent-days", "t-min-likes", "t-min-comments"]);
+  if (invalid) { invalid.focus(); return; }
+  await withBusy(btn, "识别中", async () => {
     try {
+      const normalizedTarget = await normalizeMonitorTarget(null, { quiet: true, toastErrors: true });
+      if (!normalizedTarget || platform !== PLATFORM || account !== $("t-acc").value) return;
+      const url_or_secuid = $("t-url").value.trim();
+      const downloadMode = $("t-download").value;
+      $("add-msg").textContent = "解析中…";
       await api("/api/monitors", {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           url_or_secuid, platform: PLATFORM, target_kind: "creator",
           account_id: PLATFORM === "shipinhao" ? null : ($("t-acc").value ? +$("t-acc").value : null),
-          interval_seconds: monitorIntervalSeconds("t-interval"),
+          interval_seconds: interval,
           initial_backfill_count: !["xhs", "rednote"].includes(PLATFORM)
             ? ($("t-backfill").value === "" ? null : +$("t-backfill").value) : 0,
           download_dir: downloadMode === "none" ? "" : $("t-dir").value.trim(),
@@ -45,12 +49,12 @@ async function addMonitor() {
       ["t-url", "t-dir", "t-alias", "t-dl-keywords"].forEach(id => { if ($(id)) $(id).value = ""; });
       setMetaValue("t-group", ""); setMetaValue("t-tags", "");
       resetMonitorTargetState();
+      updateTaskSummary();
       $("add-msg").textContent = "已添加 ✓";
       toast("已开始主页作品监控", "ok");
       globalThis.CreatorHubWorkbench?.completed?.("monitors");
     } catch (e) { $("add-msg").textContent = "失败: " + e.message; toast("添加失败:" + e.message, "err"); }
-  });
-  refreshMonitors();
+    refreshMonitors();
   });
 }
 function numericSelectOptions(current, choices, unit = "") {
@@ -72,8 +76,10 @@ function monitorIntervalText(seconds) {
   if (left) parts.push(`${left} 秒`);
   return parts.join(" ");
 }
-function monitorIntervalOptions(current, allowGlobal = false) {
-  const choices = [1, 5, 10, 15, 30, 60, 300, 600, 1800, 3600, 21600, 86400]
+const HOME_INTERVALS = [60, 300, 600, 900, 1800, 3600, 21600, 86400];
+function monitorIntervalOptions(current, allowGlobal = false, home = false) {
+  const choices = (home ? HOME_INTERVALS
+    : [1, 5, 10, 15, 30, 60, 300, 600, 1800, 3600, 21600, 86400])
     .map(seconds => [seconds, `每 ${monitorIntervalText(seconds)}`]);
   if (allowGlobal) choices.unshift([0, "跟随全局设置"]);
   const selected = choices.some(([seconds]) => seconds === Number(current)) ? String(current) : "custom";
@@ -83,7 +89,7 @@ function monitorIntervalOptions(current, allowGlobal = false) {
 }
 function setupMonitorInterval(id, seconds, allowGlobal = false) {
   const select = $(id);
-  select.innerHTML = monitorIntervalOptions(seconds, allowGlobal);
+  select.innerHTML = monitorIntervalOptions(seconds, allowGlobal, ["t-interval", "em-interval"].includes(id));
   select.dataset.allowGlobalInterval = String(allowGlobal);
   select.insertAdjacentHTML("afterend", `<div id="${id}-custom" class="monitor-interval-custom" hidden>
     <div class="form-field"><label for="${id}-amount">间隔数值</label>
@@ -116,25 +122,27 @@ function setupMonitorInterval(id, seconds, allowGlobal = false) {
   amount.addEventListener("input", () => setFieldError(amount, ""));
   sync();
 }
-function monitorIntervalSeconds(id) {
+function monitorIntervalSeconds(id, quiet = false) {
   const select = $(id), custom = select.value === "custom";
   const input = custom ? $(id + "-amount") : select;
+  if (!input && quiet) return null;
   const raw = input.value.trim();
   const scale = custom ? Number($(id + "-unit").value) : 1;
   const seconds = Number(raw) * scale, rounded = Math.round(seconds);
   if (!custom && raw === "0" && select.dataset.allowGlobalInterval === "true") return 0;
   if (!raw || ![1, 60].includes(scale) || !Number.isFinite(seconds)
       || rounded < 1 || rounded > 86400 || Math.abs(seconds - rounded) > 1e-6) {
+    if (quiet) return null;
     const message = "请输入 1–86400 秒的间隔，换算后须为整秒";
     setFieldError(input, message); input.focus();
     uiEditorError(message, input.id);
   }
-  setFieldError(input, "");
+  if (!quiet) setFieldError(input, "");
   return rounded;
 }
 async function editMonitor(id) {
   const item = monitorById(id); if (!item) return;
-  const accounts = _preferCrawlAccounts(ACCOUNTS.filter(a => a.platform === item.platform && a.status !== "invalid"));
+  const accounts = monitorAccounts(item.platform);
   const supportsQuality = QUALITY_PLATFORMS.includes(item.platform);
   const accountOptions = accOptions(accounts, item.account_id ? "保持当前绑定" : "不指定账号", { preferCrawler: true });
   const intervalOptions = monitorIntervalOptions(item.interval_seconds || 300);
@@ -382,6 +390,18 @@ async function monBatchDelete() {
     } catch (e) { toast("批量删除失败:" + e.message, "err"); }
   });
 }
+function _monitorAccountState(t) {
+  const acc = t.account_id ? ACCOUNTS.find(a => a.id === t.account_id) : null;
+  const accRequired = MONITOR_ACCOUNT_REQUIRED.includes(t.platform);
+  const status = t.account_id
+    ? (t.account_status || (acc ? acc.status : "missing"))
+    : "";
+  const nickname = (acc && acc.nickname) || t.account_nickname || "";
+  const invalid = Boolean(t.account_id && status && status !== "active");
+  const missingRequired = !t.account_id && accRequired;
+  const blocked = (t.target_kind || "creator") === "creator" && (invalid || missingRequired);
+  return { acc, accRequired, status, nickname, invalid, missingRequired, blocked };
+}
 function monRow(t) {
   const isLegacyKeyword = (t.target_kind || "creator") !== "creator";
   const plainLabel = isLegacyKeyword
@@ -389,30 +409,42 @@ function monRow(t) {
   const label = isLegacyKeyword
     ? `<span class="ic-text">${ic("i-hash")}${esc(t.keyword)}</span> <span class="pill q bare" title="关键词监控已下线，仅保留历史记录查看与删除；按词搜索请使用关键词采集">历史关键词(已下线)</span>`
     : esc(t.nickname || (t.sec_uid || "").slice(0, 12));
-  const acc = ACCOUNTS.find(a => a.id === t.account_id);
-  const accRequired = MONITOR_ACCOUNT_REQUIRED.includes(t.platform);
+  const { acc, accRequired, status: accStatus, nickname: accName, invalid: accInvalid, missingRequired: accMissingRequired, blocked: accBlocked } = _monitorAccountState(t);
+  const invalidReason = accStatus === "missing" ? "账号已删除" : "登录失效";
   const accTag = t.platform === "shipinhao"
-    ? `<div class="mut" style="font-size:11px;margin-top:2px">${acc ? `通道：本机微信客户端（附账号:${esc(acc.nickname)}）` : "通道：本机微信客户端"}</div>`
-    : acc
-    ? `<div class="mut" style="font-size:11px;margin-top:2px">账号:${esc(acc.nickname)}</div>`
+    ? (t.account_id && accInvalid
+      ? `<div class="ic-text" style="font-size:11.5px;margin-top:2px;color:var(--danger)" title="附带账号登录态已失效或已删除，自动采集已拦截，请重新登录或编辑解绑/更换账号">${ic("i-info")}通道：本机微信客户端（附账号:${esc(accName || "#" + t.account_id)} · ${invalidReason}）</div>`
+      : `<div class="mut" style="font-size:11.5px;margin-top:2px">${acc || accName ? `通道：本机微信客户端（附账号:${esc(accName)}）` : "通道：本机微信客户端"}</div>`)
+    : t.account_id && accInvalid
+    ? `<div class="ic-text" style="font-size:11.5px;margin-top:2px;color:var(--danger)" title="绑定账号登录态已失效或已删除，自动采集已拦截，请先重新登录或在「编辑」中更换账号">${ic("i-info")}账号:${esc(accName || "#" + t.account_id)} · ${invalidReason}</div>`
+    : acc || accName
+    ? `<div class="mut" style="font-size:11.5px;margin-top:2px">账号:${esc(accName)}</div>`
     : accRequired
-    ? `<div class="ic-text" style="font-size:11px;margin-top:2px;color:var(--danger)">${ic("i-info")}未绑定账号</div>`
-    : `<div class="mut" style="font-size:11px;margin-top:2px">匿名抓取（未绑号）</div>`;
+    ? `<div class="ic-text" style="font-size:11.5px;margin-top:2px;color:var(--danger)">${ic("i-info")}未绑定账号</div>`
+    : `<div class="mut" style="font-size:11.5px;margin-top:2px">匿名抓取（未绑号）</div>`;
   const downloadLabel = t.download_enabled === false ? "仅记录"
     : ({ all: "全部下载", video: "仅视频", images: "仅图集" }[t.media_filter] || "全部下载");
   const showQualityPill = QUALITY_PLATFORMS.includes(t.platform) && t.download_enabled !== false && t.media_filter !== "images";
   const selected = selMon.has(t.id);
+  const statusPill = isLegacyKeyword
+    ? `<span class="pill paused">已下线</span>`
+    : (t.enabled && accBlocked)
+    ? `<span class="pill invalid" title="绑定账号登录态已失效或未绑定，已暂停自动采集，请先重新登录或在「编辑」中更换账号">${accMissingRequired ? "未绑账号" : (accStatus === "missing" ? "账号已删" : "账号失效")}</span>`
+    : t.enabled
+    ? `<span class="pill active">监控中</span>`
+    : `<span class="pill paused">已暂停</span>`;
   return `<tr${selected ? ' class="is-selected"' : ""}>
     <td class="task-check-cell"><label class="task-selection" title="选择此主页作品监控"><input type="checkbox" data-id="${t.id}" aria-label="选择主页作品监控 ${esc(plainLabel)}" onchange="monToggleOne(${t.id}, this.checked)"${selected ? " checked" : ""}></label></td>
     <td><div class="user-cell">${t.avatar ? `<img class="avatar" src="${esc(safeMediaUrl(t.avatar))}" alt="" referrerpolicy="no-referrer">` : `<span class="wb-avatar-fallback" style="width:30px;height:30px;flex:0 0 30px;font-size:13px;border-radius:50%" aria-hidden="true">${esc((plainLabel || "监").replace(/^#/, "").slice(0, 1))}</span>`}<div><span title="${esc(plainLabel)}">${label}</span>${t.alias ? `<div class="alias-line" title="${esc(t.alias)}">${esc(t.alias)}</div>` : ""}${accTag}</div></div></td>
     <td>${metaChips(t)}</td>
-    <td class="num"><button type="button" class="ghost sm monitor-record-link" data-monitor-records="${t.id}" onclick="showMonitorRecords(${t.id})">查看记录 <span>${t.content_count || 0}</span></button></td>
+    <td class="num"><button type="button" class="ghost sm monitor-record-link" data-monitor-records="${t.id}" onclick="showMonitorRecords(${t.id})">查看记录 <span>${t.content_count || 0}</span></button>
+      ${t.content_count ? `<button type="button" class="ghost sm" onclick="openMediaLibrary('monitor',null,${t.id})" title="查看该监控的本地素材">任务素材</button>` : ""}</td>
     <td class="num">${monitorIntervalText(t.interval_seconds)}</td>
     <td class="wrap" style="max-width:240px">
       <div style="display:flex;gap:4px;flex-wrap:wrap;align-items:center"><span class="pill q bare">${downloadLabel}</span>${showQualityPill ? `<span class="pill q bare">${QMAP[t.video_quality] || "默认画质"}</span>` : ""}${monitorStrategySummary(t)}</div>
       ${t.download_dir ? `<div class="mut" title="${esc(t.download_dir)}" style="font-size:11px;margin-top:3px;max-width:210px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">目录：${esc(t.download_dir)}</div>` : ""}</td>
-    <td class="mut">${t.last_scan_at ? new Date(t.last_scan_at + "Z").toLocaleString() : "—"}${t.last_error ? ` <span class="warn-ic" title="${esc(t.last_error)}">${ic("i-info")}</span>` : ""}${isLegacyKeyword ? "" : autoRunHint(t.next_auto_run_at)}</td>
-    <td><span class="pill ${isLegacyKeyword ? "paused" : (t.enabled ? "active" : "paused")}">${isLegacyKeyword ? "已下线" : (t.enabled ? "监控中" : "已暂停")}</span></td>
+    <td class="mut">${t.last_scan_at ? new Date(t.last_scan_at + "Z").toLocaleString() : "—"}${t.last_error ? ` <span class="warn-ic" title="${esc(t.last_error)}">${ic("i-info")}</span>` : ""}${isLegacyKeyword || accBlocked ? "" : autoRunHint(t.next_auto_run_at)}</td>
+    <td>${statusPill}</td>
     <td class="acttd">
       ${isLegacyKeyword ? "" : `<button class="ghost sm" onclick="runNow(${t.id})">立即抓取</button>
       <button class="ghost sm" onclick="editMonitor(${t.id})">编辑</button>
@@ -434,6 +466,21 @@ function renderMonitorRows() {
     return [monitorBaseName(t), t.alias, t.group_name, ...itemTags(t)]
       .join(" ").toLocaleLowerCase().includes(query);
   });
+  const subEl = $("mon-list-sub");
+  if (subEl) {
+    const creatorTargets = MONITORS.filter(t => (t.target_kind || "creator") === "creator");
+    let runningCount = 0;
+    let blockedEnabledCount = 0;
+    for (const t of creatorTargets) {
+      if (!t.enabled) continue;
+      if (_monitorAccountState(t).blocked) blockedEnabledCount += 1;
+      else runningCount += 1;
+    }
+    if (runningCount && blockedEnabledCount) subEl.textContent = `${runningCount} 运行中 · ${blockedEnabledCount} 账号失效`;
+    else if (runningCount) subEl.textContent = `${runningCount} 运行中`;
+    else if (blockedEnabledCount) subEl.textContent = `${blockedEnabledCount} 账号失效已拦截`;
+    else subEl.textContent = creatorTargets.length ? "已暂停" : "";
+  }
   if ($("mon-filter-count")) $("mon-filter-count").textContent = `显示 ${rows.length} / ${MONITORS.length}`;
   $("mon-table").innerHTML = rows.map(monRow).join("")
     || empty(9, "没有匹配的监控", "i-target", MONITORS.length ? "调整分组、标签或搜索条件" : "添加目标后，在这里查看采集进度。", MONITORS.length ? "" : "monitors");
@@ -479,11 +526,78 @@ function renderInlineDownloadProgHtml(recordId, downloadStatus = "", liveTask = 
   return `<div class="dl-inline-prog">${bar}<div class="dl-inline-prog-meta progress-num">${esc(parts.join(" · ") || "正在下载…")}</div></div>`;
 }
 let _CONTENT_DL_REFRESH_TIMER = null;
+let _LAST_LIVE_CONTENT_REFRESH_AT = 0;
+const _SCAN_DL_REFRESHED = new Set();
+const _SCAN_LIVE_COUNT = new Map();
+function scheduleLiveContentsRefresh(minGapMs = 1100) {
+  if (typeof CURRENT_TAB === "undefined" || CURRENT_TAB !== "monitors") return;
+  const now = Date.now();
+  const elapsed = now - _LAST_LIVE_CONTENT_REFRESH_AT;
+  if (elapsed >= minGapMs && !_CONTENT_DL_REFRESH_TIMER) {
+    _LAST_LIVE_CONTENT_REFRESH_AT = now;
+    refreshContents(false);
+    return;
+  }
+  if (_CONTENT_DL_REFRESH_TIMER) return;
+  const wait = Math.max(250, minGapMs - Math.max(0, elapsed));
+  _CONTENT_DL_REFRESH_TIMER = setTimeout(() => {
+    _CONTENT_DL_REFRESH_TIMER = null;
+    if (typeof CURRENT_TAB !== "undefined" && CURRENT_TAB === "monitors") {
+      _LAST_LIVE_CONTENT_REFRESH_AT = Date.now();
+      refreshContents(false);
+    }
+  }, wait);
+}
+function effectiveContentDlStatus(recordId, dbStatus) {
+  const live = window.CreatorHubProgress?.getTask?.("download:content:" + recordId);
+  if (live) {
+    if (live.status === "running") return "downloading";
+    if (live.status === "queued" && (!dbStatus || dbStatus === "pending" || dbStatus === "skipped" || dbStatus === "failed")) return "pending";
+  }
+  return dbStatus || "pending";
+}
+function syncInlineDownloadPill(recId, taskStatus) {
+  const nextStatus = taskStatus === "running"
+    ? "downloading"
+    : taskStatus === "queued"
+      ? "pending"
+      : taskStatus === "completed"
+        ? "done"
+        : taskStatus === "failed"
+          ? "failed"
+          : "";
+  if (!nextStatus) return;
+  document.querySelectorAll(`[data-dl-pill="${recId}"]`).forEach(pill => {
+    pill.className = `pill ${nextStatus}`;
+    pill.textContent = contentStatusLabel(nextStatus);
+  });
+}
 window.addEventListener("creatorhub:progress:update", e => {
   const task = e?.detail?.task;
   if (!task) return;
-  if (task.category === "monitor_scan" && _WATCHED_MONITOR_SCANS.has(task.task_key)) {
-    if (["completed", "failed", "canceled", "skipped"].includes(task.status)) {
+  if (task.category === "monitor_scan") {
+    if (
+      task.status === "running"
+      && typeof CURRENT_TAB !== "undefined"
+      && CURRENT_TAB === "monitors"
+    ) {
+      const taskPf = String(task.platform || "");
+      const taskTid = String(task.extra?.target_id || String(task.task_key || "").split(":")[1] || "");
+      const matchesView = (!taskPf || taskPf === PLATFORM) && (!CONTENT_SRC || !taskTid || String(CONTENT_SRC) === taskTid);
+      if (matchesView) {
+        const stamp = `${task.task_key}:${task.started_at || ""}`;
+        const liveCount = Number(task.metrics?.saved || 0) + Number(task.metrics?.updated || 0);
+        const prevCount = _SCAN_LIVE_COUNT.get(stamp) || 0;
+        if (liveCount > prevCount) {
+          _SCAN_LIVE_COUNT.set(stamp, liveCount);
+          scheduleLiveContentsRefresh(1100);
+        } else if (task.phase === "downloading" && !_SCAN_DL_REFRESHED.has(stamp)) {
+          _SCAN_DL_REFRESHED.add(stamp);
+          scheduleLiveContentsRefresh(350);
+        }
+      }
+    }
+    if (_WATCHED_MONITOR_SCANS.has(task.task_key) && ["completed", "failed", "canceled", "skipped"].includes(task.status)) {
       _WATCHED_MONITOR_SCANS.delete(task.task_key);
       const r = task.extra?.result;
       const tid = Number(task.extra?.target_id || 0);
@@ -507,14 +621,12 @@ window.addEventListener("creatorhub:progress:update", e => {
   if (task.category === "monitor_download" && typeof CURRENT_TAB !== "undefined" && CURRENT_TAB === "monitors") {
     const recId = Number(task.extra?.record_id || String(task.task_key || "").split(":")[2] || 0);
     if (!recId) return;
+    syncInlineDownloadPill(recId, task.status);
     document.querySelectorAll(`[data-dl-prog="${recId}"]`).forEach(slot => {
       slot.innerHTML = renderInlineDownloadProgHtml(recId, ["queued", "running"].includes(task.status) ? "downloading" : "", task);
     });
-    if (["completed", "failed"].includes(task.status)) {
-      clearTimeout(_CONTENT_DL_REFRESH_TIMER);
-      _CONTENT_DL_REFRESH_TIMER = setTimeout(() => {
-        if (typeof CURRENT_TAB !== "undefined" && CURRENT_TAB === "monitors") refreshContents(false);
-      }, 450);
+    if (["completed", "failed", "canceled"].includes(task.status)) {
+      scheduleLiveContentsRefresh(450);
     }
   }
 });
@@ -620,6 +732,7 @@ function updateContentSelBar() {
   const ids = [...document.querySelectorAll(CONTENT_CBS)].map(cb => +cb.dataset.id).filter(Boolean);
   const allSel = ids.length > 0 && ids.every(id => selContent.has(id));
   const selectedOnPage = ids.filter(id => selContent.has(id)).length;
+  $("content-reuse").hidden = selectedOnPage === n && !CONTENTS.some(r => selContent.has(r.id) && r.download_status === "done" && r.local_path?.trim());
   const btn = $("content-selall-btn"); if (btn) btn.textContent = allSel ? "取消全选" : "全选";
   const sa = $("content-selall"); if (sa) { sa.checked = allSel; sa.indeterminate = selectedOnPage > 0 && !allSel; }
 }
@@ -708,6 +821,7 @@ function noteCard(r) {
     : `<div class="ncard-cover ph" onclick="openPreview(${r.id})">${ic(r.media_type === "images" ? "i-image" : "i-film")}</div>`;
   const hasLocal = Boolean(String(r.local_path || "").trim());
   const canPickRepost = ["douyin", "bilibili", "instagram", "twitter", "facebook", "youtube"].includes(PLATFORM) && r.download_status === "done";
+  const effStatus = effectiveContentDlStatus(r.id, r.download_status);
   return `<div class="ncard">
     ${cover}
     <span class="ncard-type">${ic(typeIc)}${esc(typeLabel)}</span>
@@ -720,12 +834,13 @@ function noteCard(r) {
         <span>${fmtTime(r.create_time)}</span>
         <span class="like">${ic("i-heart")}${fmtNum(r.like_count)} · 💬${fmtNum(r.comment_count)}</span>
       </div>
-      <div data-dl-prog="${r.id}">${renderInlineDownloadProgHtml(r.id, r.download_status)}</div>
+      <div data-dl-prog="${r.id}">${renderInlineDownloadProgHtml(r.id, effStatus)}</div>
       <div class="ncard-actions">
-        <span class="pill ${r.download_status}" title="${esc(r.error || "")}">${contentStatusLabel(r.download_status)}${r.error ? " ⓘ" : ""}</span>
+        <span class="pill ${effStatus}" data-dl-pill="${r.id}" title="${esc(r.error || "")}">${contentStatusLabel(effStatus)}${r.error ? " ⓘ" : ""}</span>
         ${(hasLocal || ((PLATFORM === "twitter" || PLATFORM === "facebook") && r.desc)) ? `<button type="button" class="ghost sm ncard-icon-btn" onclick="openMediaInHubForTranscript('monitor',${r.id})" title="提取文案与AI拆解" aria-label="提取文案">${ic("i-captions")}</button>` : ""}
         ${hasLocal ? `<button type="button" class="ghost sm ncard-icon-btn" onclick="revealContentPath(${r.id},this)" title="打开文件夹" aria-label="打开文件夹">${ic("i-folder")}</button>` : ""}
         ${["failed", "skipped"].includes(r.download_status) ? `<button type="button" class="ghost sm" onclick="retryDl(${r.id})">${r.download_status === "skipped" ? "下载" : "重试"}</button>` : ""}
+        ${hasLocal ? `<button type="button" class="ghost sm" onclick="openMediaLibrary('monitor',${r.id})">复用素材</button>` : ""}
         ${canPickRepost ? `<button type="button" class="ghost sm" onclick="pickRepostTarget(${r.id})">转发</button>` : ""}
         ${(PLATFORM === "xhs" && r.download_status === "done") ? `<button type="button" class="ghost sm" onclick="repostDouyin(${r.id})">发抖音</button>` : ""}
         <button type="button" class="ghost sm danger ncard-icon-btn" onclick="delContent(${r.id})" title="删除" aria-label="删除">${ic("i-trash")}</button>
@@ -743,7 +858,7 @@ function renderContentPager(meta) {
   CONTENT_TOTAL = total;
   CONTENT_PAGE_SIZE = pageSize;
   CONTENT_PAGE = page;
-  if ($("content-page-size")) $("content-page-size").value = String(pageSize);
+  if ($("content-page-size")) { $("content-page-size").value = String(pageSize); $("content-page-size")._csSync?.(); }
   if ($("content-page-input")) {
     $("content-page-input").value = String(page);
     $("content-page-input").max = String(pages);
@@ -754,7 +869,7 @@ function renderContentPager(meta) {
   if ($("content-prev")) $("content-prev").disabled = page <= 1;
   if ($("content-next")) $("content-next").disabled = page >= pages;
   if ($("content-last")) $("content-last").disabled = page >= pages;
-  pager.hidden = total <= pageSize;
+  pager.hidden = total === 0;
 }
 function contentPageCount() {
   return Math.max(1, Math.ceil(CONTENT_TOTAL / CONTENT_PAGE_SIZE));
@@ -886,6 +1001,7 @@ async function refreshContents(resetPage = false) {
     const durBadge = durText ? `<span class="thumb-dur">${esc(durText)}</span>` : "";
     const specSub = [r.quality, durText].filter(Boolean).join(" · ");
     const hasLocal = Boolean(String(r.local_path || "").trim());
+    const effStatus = effectiveContentDlStatus(r.id, r.download_status);
     return `<tr>
       <td class="content-check-cell"><label class="content-selection" title="选择这条作品"><input type="checkbox" data-id="${r.id}" aria-label="选择这条作品" onchange="contentToggleOne(${r.id}, this.checked)" ${selContent.has(r.id) ? "checked" : ""}></label></td>
       <td class="content-cover-cell"><span class="content-cover-box" onclick="openPreview(${r.id})" title="点击站内预览">${r.cover_url ? `<img class="thumb" src="${esc(safeMediaUrl(r.cover_url))}" alt="封面" loading="lazy" referrerpolicy="no-referrer">` : `<span class="content-cover-empty">${ic(r.media_type === "images" ? "i-image" : "i-film")}</span>`}${durBadge}</span></td>
@@ -897,13 +1013,14 @@ async function refreshContents(resetPage = false) {
       <td class="content-record-time"><span class="content-origin-label">抓取入库</span>${contentCapturedTime(r.captured_at)}<div class="content-published-time">发布 · ${fmtTime(r.create_time)}</div></td>
       <td class="content-metrics num"><span class="metric like">${ic("i-heart")}${fmtNum(r.like_count)}</span><span class="metric">${ic("i-msg")}${fmtNum(r.comment_count)}</span></td>
       <td class="content-status-cell">
-        <div class="content-status-row"><span class="pill ${r.download_status}">${contentStatusLabel(r.download_status)}</span>${r.error ? `<span class="warn-ic" data-tip="${esc(r.error)}" title="${esc(r.error)}">${ic("i-info")}</span>` : ""}</div>
-        <div data-dl-prog="${r.id}">${renderInlineDownloadProgHtml(r.id, r.download_status)}</div>
+        <div class="content-status-row"><span class="pill ${effStatus}" data-dl-pill="${r.id}">${contentStatusLabel(effStatus)}</span>${r.error ? `<span class="warn-ic" data-tip="${esc(r.error)}" title="${esc(r.error)}">${ic("i-info")}</span>` : ""}</div>
+        <div data-dl-prog="${r.id}">${renderInlineDownloadProgHtml(r.id, effStatus)}</div>
         ${contentPathCell(r)}
       </td>
       <td class="content-action-cell acttd">
         <div class="content-action-buttons">
           <button type="button" class="ghost sm content-icon-btn" onclick="openPreview(${r.id})" data-tip="站内预览" title="站内预览" aria-label="预览作品">${ic("i-eye")}</button>
+          ${hasLocal ? `<button type="button" class="ghost sm content-icon-btn" onclick="openMediaLibrary('monitor',${r.id})" title="复用素材" aria-label="复用素材">${ic("i-library")}</button>` : ""}
           ${(hasLocal || ((PLATFORM === "twitter" || PLATFORM === "facebook") && r.desc)) ? `<button type="button" class="ghost sm content-icon-btn" onclick="openMediaInHubForTranscript('monitor',${r.id})" data-tip="提取文案与AI拆解" title="提取文案与AI拆解" aria-label="提取文案">${ic("i-captions")}</button>` : ""}
           ${hasLocal ? `<button type="button" class="ghost sm content-icon-btn local-path-action reveal" onclick="revealContentPath(${r.id},this)" data-tip="在文件夹中显示" title="在文件夹中显示" aria-label="在文件夹中显示">${ic("i-folder")}</button>` : ""}
           ${["failed", "skipped"].includes(r.download_status) ? `<button type="button" class="ghost sm" onclick="retryDl(${r.id})">${r.download_status === "skipped" ? "下载" : "重试"}</button>` : ""}

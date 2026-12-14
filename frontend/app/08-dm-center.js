@@ -3,6 +3,7 @@
 // ─── 私信实时接收(SSE):进 DM 面板订阅,新消息即时刷新;离开断开 ───
 let DM_SSE = null, DM_SSE_ACC = "", DM_AUTO_TASKS = [], DM_AUTO_RULES = [], DM_REFRESH_TIMER = null;
 function startDmStream() {
+  if (document.hidden) return;
   // 幂等:同账号已连就不重连(避免每次面板刷新/收到消息都断开重来)
   if ((DM_SSE || DM_REFRESH_TIMER) && DM_SSE_ACC === HUB_ACC &&
       (!DM_SSE || DM_SSE.readyState !== 2)) return;
@@ -20,7 +21,10 @@ function startDmStream() {
       else refreshDmConvs();
       if (PLATFORM === "xhs" && evt.type === "auto_reply") refreshDmAutomation();
     };
-    DM_SSE.onerror = () => { /* EventSource 自带重连 */ };
+    DM_SSE.addEventListener("superseded", () => { stopDmStream(); });
+    DM_SSE.onerror = () => {
+      if (document.hidden) stopDmStream();
+    };
   } catch (_) {}
 }
 function stopDmStream() {
@@ -28,18 +32,66 @@ function stopDmStream() {
   if (DM_REFRESH_TIMER) { clearInterval(DM_REFRESH_TIMER); DM_REFRESH_TIMER = null; }
   DM_SSE_ACC = "";
 }
+if (typeof document !== "undefined") {
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      stopDmStream();
+    } else if (typeof CURRENT_TAB !== "undefined" && CURRENT_TAB === "hub" && typeof HUB_TAB !== "undefined" && HUB_TAB === "dm" && HUB_ACC) {
+      startDmStream();
+    }
+  });
+  window.addEventListener("pagehide", stopDmStream);
+  window.addEventListener("beforeunload", stopDmStream);
+}
+
+const DM_UNSUPPORTED_SYNC_REASON = {
+  kuaishou: "快手普通账号网页端未开放完整私信收件箱，暂不支持自动同步；请点右侧「打开浏览器收发」或使用快手 App。",
+  shipinhao: "视频号网页端暂不支持私信会话同步，请在桌面微信中收发。",
+  tiktok: "TikTok 暂未开放网页私信同步，请点右侧「打开浏览器收发」手动操作。",
+  rednote: "海外小红书暂未开放国内私信协议通道，暂不支持自动同步。",
+  youtube: "YouTube 平台暂不提供站内私信功能。",
+};
+function dmUnsupportedReason(platform = PLATFORM) {
+  return DM_UNSUPPORTED_SYNC_REASON[platform] || "";
+}
+function syncDmPlatformUI() {
+  const hint = $("dm-platform-hint");
+  const syncBtn = $("dm-sync-btn");
+  const unsupported = dmUnsupportedReason(PLATFORM);
+  if (hint) {
+    const text = unsupported
+      ? unsupported
+      : PLATFORM === "douyin"
+        ? "支持同步会话和历史消息，并可在面板内直接回复或发起新私信。"
+        : PLATFORM === "xhs"
+          ? "支持同步会话和历史，复用账号 Chrome 的原生实时推送，并以低频检查补偿漏推；自动回复默认先生成待审核草稿。"
+          : "支持同步当前平台的私信会话与发送回复，也可点右侧「打开浏览器收发」手动处理。";
+    hint.innerHTML = `<span class="ic-text"><svg aria-hidden="true"><use href="#i-msg"/></svg><b>网页私信</b></span>：${esc(text)}`;
+  }
+  if (syncBtn) {
+    syncBtn.disabled = !!unsupported;
+    syncBtn.title = unsupported || "同步当前账号的私信会话";
+  }
+}
 
 async function refreshDmConvs() {
+  syncDmPlatformUI();
   const isCurrent = beginViewRequest("dm-convs", () => String(HUB_ACC));
   const box = $("dm-convs"); if (!box) return;
   if (!HUB_ACC) { box.innerHTML = `<div class="empty" style="padding:24px"><div class="empty-t">请先选择账号</div></div>`; return; }
+  const unsupported = dmUnsupportedReason(PLATFORM);
   try {
     const list = await api("/api/dm/conversations?account_id=" + HUB_ACC);
     if (!isCurrent()) return;
     DM_CONVS = list;
     if ($("hb-dm")) $("hb-dm").textContent = list.length;
+    const emptySub = unsupported
+      ? (PLATFORM === "shipinhao" ? "请在桌面微信中查看或回复私信"
+        : PLATFORM === "youtube" ? "YouTube 暂不提供站内私信"
+        : "请点右上「打开浏览器收发」或使用官方 App")
+      : "点右上「同步私信」";
     box.innerHTML = list.length ? list.map(convRow).join("")
-      : `<div class="empty" style="padding:24px"><div class="empty-ic">${ic("i-send")}</div><div class="empty-t">暂无会话</div><div class="empty-sub">点右上「同步私信」</div></div>`;
+      : `<div class="empty" style="padding:24px"><div class="empty-ic">${ic("i-send")}</div><div class="empty-t">${unsupported ? "暂不支持自动同步" : "暂无会话"}</div><div class="empty-sub">${esc(emptySub)}</div></div>`;
     if (DM_CONV) { const el = box.querySelector(`.dm-conv[data-conv="${cssAttr(DM_CONV)}"]`); if (el) el.classList.add("active"); }
   } catch (e) { if (!isCurrent()) return; box.innerHTML = `<div class="empty" style="padding:24px"><div class="empty-t">加载失败:${esc(e.message)}</div></div>`; }
 }
@@ -53,6 +105,8 @@ function convRow(c) {
 }
 async function syncDm() {
   if (!HUB_ACC) { toast("请先选择账号", "err"); return; }
+  const unsupported = dmUnsupportedReason(PLATFORM);
+  if (unsupported) { toast(unsupported, "info", 6000); return; }
   await withBusy(evtBtn(), "同步中", async () => {
     try {
       const r = await api("/api/accounts/" + HUB_ACC + "/dm/sync", { method: "POST" });
@@ -311,51 +365,56 @@ function accOptions(list, ph, opts = {}) {
   return `<option value="">${ph}</option>` +
     ordered.map(a => `<option value="${a.id}">${esc(a.nickname)}${a.has_creator ? " · 创作号" : ""}${_accountRoleTag(a, !!opts.preferCrawler)}${a.status === "invalid" ? "（登录失效）" : ""}</option>`).join("");
 }
+// 首次进入平台才默认选第一个账号。后台同步时保留选择；原账号失效则留空，避免悄悄换号。
+function syncAccountOptions(sel, list, placeholder, { preferCrawler = false, defaultId = "", localOnly = false } = {}) {
+  const current = sel.value;
+  const firstLoad = sel.dataset.accountPlatform !== PLATFORM;
+  const options = accOptions(list, placeholder, { preferCrawler });
+  if (!firstLoad && sel._accountOptions === options && sel._localOnly === localOnly) return;
+  sel._accountOptions = options;
+  sel._localOnly = localOnly;
+  sel.innerHTML = options;
+  sel.value = localOnly ? "" : list.some(a => String(a.id) === current) ? current
+    : firstLoad ? String(defaultId || "") : "";
+  if (list.length || localOnly) sel.dataset.accountPlatform = PLATFORM;
+  sel._csSync?.();
+}
+function monitorAccounts(platform) {
+  return _preferCrawlAccounts(ACCOUNTS.filter(a => a.platform === platform && a.status === "active"
+    && (a.has_monitor_session ?? (!MONITOR_ACCOUNT_REQUIRED.includes(platform) || platform === "douyin" || a.has_storage || a.has_creator))));
+}
+function collectionAccounts(platform, accounts = ACCOUNTS) {
+  return _preferCrawlAccounts(accounts.filter(a => a.platform === platform && a.status === "active"
+    && a.has_storage && a.account_role !== "publish"));
+}
 function populateAccountSelect() {
   const sel = $("t-acc"); if (!sel) return;
-  const current = sel.value;
   const required = MONITOR_ACCOUNT_REQUIRED.includes(PLATFORM);
   const channels = PLATFORM === "shipinhao";
   const platformName = PF_NAME[PLATFORM] || "当前平台";
-  const list = required
-    ? _preferCrawlAccounts(ACCOUNTS.filter(a => a.status === "active" && (a.has_storage || a.has_creator)))
-    : _preferCrawlAccounts(ACCOUNTS);
-  sel.innerHTML = accOptions(
-    list,
+  const list = monitorAccounts(PLATFORM);
+  syncAccountOptions(sel, list,
     required ? (list.length ? `请选择${platformName}账号(必选)` : `暂无可用${platformName}账号`) : channels ? "默认走本机微信客户端（无需账号）" : "不指定账号（匿名抓取）",
-    { preferCrawler: true },
+    { preferCrawler: true, localOnly: channels, defaultId: required && list.find(a => a.account_role !== "publish")?.id },
   );
-  // 需登录平台默认优先选中非 publish 角色的活跃账号
-  if (channels) sel.value = "";
-  else if (list.some(a => String(a.id) === current)) sel.value = current;
-  else if (required && list.length) sel.value = String(list[0].id);
-  else sel.value = "";
   if ($("t-acc-wrap")) $("t-acc-wrap").style.display = channels ? "none" : "";
-  if (sel._csSync) sel._csSync();
 }
 function collectionRequiresAccount(platform = PLATFORM) {
   return platform !== "shipinhao";
 }
 function populateCollectionAccount() {
   const sel = $("col-account"); if (!sel) return;
-  const current = sel.value;
   const platformName = PF_NAME[PLATFORM] || "平台";
   const requiresAccount = collectionRequiresAccount(PLATFORM);
   const channels = PLATFORM === "shipinhao";
-  const list = _preferCrawlAccounts(ACCOUNTS.filter(a => a.platform === PLATFORM && a.status !== "invalid" && a.has_storage));
+  const list = collectionAccounts(PLATFORM);
   const placeholder = requiresAccount
-    ? (list.length ? `请选择${platformName}账号` : `暂无可用${platformName}账号`)
+    ? (list.length ? `请选择${platformName}账号` : "请先登录采集号或混合号")
     : "使用本机微信通道（无需网页账号）";
-  sel.innerHTML = accOptions(list, placeholder, { preferCrawler: true });
+  syncAccountOptions(sel, list, placeholder, { preferCrawler: true, localOnly: !requiresAccount, defaultId: list[0]?.id });
   sel.required = requiresAccount;
   if ($("col-account-wrap")) $("col-account-wrap").style.display = (channels && !requiresAccount) ? "none" : "";
-  if (!requiresAccount) {
-    setFieldError(sel, "");
-    sel.value = "";
-  } else if (list.some(a => String(a.id) === current)) sel.value = current;
-  else if (list.length) sel.value = String(list[0].id);
-  else sel.value = "";
-  if (sel._csSync) sel._csSync();
+  if (!requiresAccount) setFieldError(sel, "");
 }
 function onWatchKindChange() {
   applyWatchForm(true);
@@ -386,40 +445,26 @@ function applyWatchForm(resetFeedback = false) {
 }
 function populateWatchAccount() {
   const sel = $("w-acc"); if (!sel) return;
-  const current = sel.value;
   const channels = PLATFORM === "shipinhao";
   const required = WATCH_ACCOUNT_REQUIRED.includes(PLATFORM);
   const creatorOnly = PLATFORM === "douyin" && $("w-mode") && $("w-mode").value === "creator";
-  const baseList = required
-    ? ACCOUNTS.filter(a => a.status === "active" && (a.has_storage || a.has_creator))
-    : creatorOnly ? ACCOUNTS.filter(a => a.has_creator) : ACCOUNTS;
+  const baseList = ACCOUNTS.filter(a => a.status === "active" && (creatorOnly ? a.has_creator
+    : !required || a.has_storage || a.has_creator));
   const list = creatorOnly ? baseList : _preferCrawlAccounts(baseList);
   const ph = required
     ? (list.length ? `请选择${PF_NAME[PLATFORM] || "当前平台"}账号(必选)` : `暂无可用${PF_NAME[PLATFORM] || "当前平台"}账号`)
     : (creatorOnly ? (list.length ? "请选择创作者账号(必选)" : "无创作者账号,请先创作者登录") : channels ? "默认走本机微信客户端（无需账号）" : "不指定账号");
-  sel.innerHTML = accOptions(list, ph, { preferCrawler: !creatorOnly });
-  if (channels) sel.value = "";
-  else if (list.some(a => String(a.id) === current)) sel.value = current;
-  else if ((required || creatorOnly) && list.length) sel.value = String(list[0].id);
-  else sel.value = "";
+  syncAccountOptions(sel, list, ph, { preferCrawler: !creatorOnly, localOnly: channels, defaultId: (required || creatorOnly) && list[0]?.id });
   if ($("w-acc-wrap")) $("w-acc-wrap").style.display = channels ? "none" : "";
-  if (sel._csSync) sel._csSync();
 }
 function populateDanmakuAccount() {
   const sel = $("d-w-acc"); if (!sel) return;
-  const current = sel.value;
   const pf = PLATFORM === "bilibili" ? "bilibili" : "douyin";
   const creatorOnly = pf === "douyin" && $("d-w-mode") && $("d-w-mode").value === "creator";
-  const baseList = creatorOnly
-    ? ACCOUNTS.filter(a => a.platform === "douyin" && a.has_creator)
-    : ACCOUNTS.filter(a => a.platform === pf);
+  const baseList = ACCOUNTS.filter(a => a.platform === pf && a.status === "active" && (!creatorOnly || a.has_creator));
   const list = creatorOnly ? baseList : _preferCrawlAccounts(baseList);
   const ph = creatorOnly ? (list.length ? "请选择创作者账号(必选)" : "无创作者账号,请先创作者登录") : "不指定账号";
-  sel.innerHTML = accOptions(list, ph, { preferCrawler: !creatorOnly });
-  if (list.some(a => String(a.id) === current)) sel.value = current;
-  else if (creatorOnly && list.length) sel.value = String(list[0].id);
-  else sel.value = "";
-  if (sel._csSync) sel._csSync();
+  syncAccountOptions(sel, list, ph, { preferCrawler: !creatorOnly, defaultId: creatorOnly && list[0]?.id });
 }
 function applyDanmakuForm(resetFeedback = false) {
   const isBili = PLATFORM === "bilibili";
@@ -533,28 +578,92 @@ async function setBrowserBackend(id) {
     return;
   }
   const isXhs = account.platform === "xhs";
-  const options = browserChoiceOptions(catalog, { localOnly: false });
-  const currentChoice = account.browser_backend === "fingerprint_chromium" && account.browser_runtime_id
-    ? `fingerprint_chromium::${account.browser_runtime_id}`
-    : (account.browser_backend || (isXhs ? "local" : "default"));
-  const selected = await uiSelect({
-    title: "账号浏览器环境",
-    hint: isXhs
-      ? `${account.nickname} · 单号推荐系统 Chrome/CDP；同机多小红书号推荐切换至 Fingerprint Chromium 隔离硬件指纹。`
-      : `${account.nickname} · 切换时会关闭该账号当前浏览器，下次任务使用新内核。`,
-    options,
-    value: currentChoice,
+  const options = browserChoiceOptions(catalog, { localOnly: false, includeAdspower: true });
+  const currentChoice = account.browser_backend === "adspower"
+    ? "adspower"
+    : account.browser_backend === "fingerprint_chromium" && account.browser_runtime_id
+      ? `fingerprint_chromium::${account.browser_runtime_id}`
+      : (account.browser_backend || "default");
+
+  const payload = await new Promise(resolve => {
+    _uiResolve = resolve; _uiCancelVal = null;
+    $("ui-body").innerHTML = `
+      <div class="prelogin-section">
+        <div class="prelogin-sec-head">
+          <span class="prelogin-sec-title">${ic("i-monitor")}<span>浏览器内核 / 外部环境</span></span>
+        </div>
+        <select id="acc-be-select" style="width:100%" aria-label="浏览器内核">
+          ${options.map(o => `<option value="${esc(o.value)}"${o.value === currentChoice ? " selected" : ""}${o.disabled ? " disabled" : ""}>${esc(o.label)}</option>`).join("")}
+        </select>
+      </div>
+      <div class="prelogin-section" id="acc-be-ads-box" hidden style="margin-bottom:0">
+        <div class="prelogin-sec-head">
+          <span class="prelogin-sec-title">${ic("i-monitor")}<span>绑定 AdsPower 环境</span></span>
+          <a class="adsp-inline-link" style="font-size:11px" href="${ADSPOWER_REFERRAL_URL}" target="_blank" rel="noopener noreferrer">获取 AdsPower ${ic("i-external")}</a>
+        </div>
+        <div id="acc-be-ads-mount"></div>
+      </div>`;
+    const sel = $("acc-be-select");
+    const adsBox = $("acc-be-ads-box");
+    enhanceSelect(sel);
+
+    const adsPicker = mountAdspowerPickerControl($("acc-be-ads-mount"), {
+      platform: account.platform,
+      excludeAccountId: account.id,
+      initialProfileId: account.external_profile_id || "",
+      initialProfileName: account.external_profile_name || "",
+      onSummary: text => {
+        if (!_uiBusy && $("ui-feedback") && browserChoiceParts(sel.value).backend === "adspower") {
+          uiEditorNotice(text, false);
+        }
+      },
+    });
+
+    const syncAdsBox = () => {
+      const isAds = browserChoiceParts(sel.value).backend === "adspower";
+      adsBox.hidden = !isAds;
+      if (isAds) {
+        adsPicker.ensureLoaded();
+        adsPicker.emitSummary();
+      } else if (!$("ui-feedback")?.hidden && !_uiBusy && $("ui-feedback")) {
+        uiEditorNotice("", false);
+      }
+    };
+    sel.addEventListener("change", syncAdsBox);
+
+    _uiGetVal = () => {
+      const choice = browserChoiceParts(sel.value);
+      const picked = choice.backend === "adspower" ? adsPicker.getValue() : { profileId: "", profileName: "" };
+      return {
+        browser_backend: choice.backend,
+        browser_runtime_id: choice.runtimeId,
+        external_profile_id: picked.profileId,
+        external_profile_name: picked.profileName,
+      };
+    };
+    _uiOpen(
+      "账号浏览器环境",
+      isXhs
+        ? `${account.nickname} · 单号推荐系统 Chrome/CDP；多号推荐 Fingerprint Chromium 或绑定 AdsPower 独立环境。`
+        : `${account.nickname} · 切换时会关闭该账号当前浏览器，下次任务使用新内核。`,
+      {
+        okText: "保存切换",
+        wide: true,
+        submit: async val => {
+          if (val.browser_backend === "adspower" && !val.external_profile_id) {
+            throw new Error("请先选择或填写一个 AdsPower 环境 ID");
+          }
+        },
+      },
+    );
+    syncAdsBox();
   });
-  if (selected === null) return;
+  if (!payload) return;
   try {
-    const choice = browserChoiceParts(selected);
     const result = await api(`/api/accounts/${id}/browser-backend`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        browser_backend: choice.backend,
-        browser_runtime_id: choice.runtimeId,
-      }),
+      body: JSON.stringify(payload),
     });
     toast("浏览器环境已切换：" + loginEnvironmentText(result.environment), "ok");
     refreshAccounts();
@@ -564,7 +673,267 @@ async function setBrowserBackend(id) {
   }
 }
 
+let ADSPOWER_PROFILES = [];
+let ADSPOWER_SAVED_CFG = {
+  api_url: "http://127.0.0.1:50325",
+  api_key_set: false,
+  close_on_idle: true,
+};
+
+function _readAdspowerFormState() {
+  const apiUrl = String(($("adspower-api-url") || {}).value || "").trim();
+  const apiKey = String(($("adspower-api-key") || {}).value || "").trim();
+  const closeIdle = Boolean(($("adspower-close-idle") || {}).checked);
+  return { apiUrl, apiKey, closeIdle };
+}
+
+function _hasUnsavedAdspowerChanges() {
+  const { apiUrl, apiKey, closeIdle } = _readAdspowerFormState();
+  if (apiKey) return true;
+  const savedUrl = String(ADSPOWER_SAVED_CFG.api_url || "http://127.0.0.1:50325").trim().replace(/\/+$/, "");
+  const curUrl = (apiUrl || "http://127.0.0.1:50325").replace(/\/+$/, "");
+  if (curUrl !== savedUrl) return true;
+  if (closeIdle !== Boolean(ADSPOWER_SAVED_CFG.close_on_idle)) return true;
+  return false;
+}
+
+function _applyAdspowerConfigUI(cfg) {
+  const next = {
+    api_url: (cfg && cfg.api_url) || "http://127.0.0.1:50325",
+    api_key_set: Boolean(cfg && cfg.api_key_set),
+    close_on_idle: !cfg || cfg.close_on_idle !== false,
+  };
+  ADSPOWER_SAVED_CFG = next;
+  const urlInput = $("adspower-api-url");
+  if (urlInput) urlInput.value = next.api_url;
+  const keyInput = $("adspower-api-key");
+  if (keyInput) {
+    keyInput.value = "";
+    keyInput.type = "password";
+    keyInput.placeholder = next.api_key_set
+      ? "已保存 API Key（留空保持不变）"
+      : "在 AdsPower「API」页复制，免密可留空";
+  }
+  const eyeBtn = $("adspower-key-eye");
+  if (eyeBtn) {
+    eyeBtn.setAttribute("aria-pressed", "false");
+    eyeBtn.setAttribute("aria-label", "显示 API Key");
+    eyeBtn.innerHTML = ic("i-eye");
+  }
+  const keyBadge = $("adspower-key-badge");
+  if (keyBadge) keyBadge.hidden = !next.api_key_set;
+  const clearBtn = $("adspower-clear-key-btn");
+  if (clearBtn) clearBtn.hidden = !next.api_key_set;
+  const closeIdle = $("adspower-close-idle");
+  if (closeIdle) closeIdle.checked = next.close_on_idle;
+}
+
+async function _persistAdspowerConfig({ clearApiKey = false } = {}) {
+  const { apiUrl, apiKey, closeIdle } = _readAdspowerFormState();
+  const res = await api("/api/external-browsers/adspower/config", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      api_url: apiUrl || "http://127.0.0.1:50325",
+      api_key: clearApiKey ? null : (apiKey || null),
+      clear_api_key: Boolean(clearApiKey),
+      close_on_idle: closeIdle,
+    }),
+  });
+  _applyAdspowerConfigUI(res.config || {
+    api_url: apiUrl || "http://127.0.0.1:50325",
+    api_key_set: clearApiKey ? false : (Boolean(apiKey) || ADSPOWER_SAVED_CFG.api_key_set),
+    close_on_idle: closeIdle,
+  });
+  return res;
+}
+
+async function refreshAdspowerPanel() {
+  const urlInput = $("adspower-api-url");
+  if (!urlInput) return;
+  try {
+    const cfg = await api("/api/external-browsers/adspower/config");
+    _applyAdspowerConfigUI(cfg);
+  } catch (e) {
+    // 忽略初始化读取失败，保持默认值
+  }
+}
+
+async function saveAdspowerConfig({ silent = false } = {}) {
+  const button = silent ? null : evtBtn();
+  const run = async () => {
+    try {
+      await _persistAdspowerConfig();
+      if (!silent) toast("AdsPower 配置已保存", "ok");
+    } catch (e) {
+      toast("保存失败：" + e.message, "err");
+    }
+  };
+  if (button) await withBusy(button, "保存中", run);
+  else await run();
+}
+
+async function clearAdspowerApiKey() {
+  const button = evtBtn();
+  await withBusy(button, "清除中", async () => {
+    try {
+      await _persistAdspowerConfig({ clearApiKey: true });
+      const pill = $("adspower-status-pill");
+      if (pill) {
+        pill.className = "pill bare";
+        pill.textContent = "未检测";
+      }
+      toast("已清除保存的 AdsPower API Key", "info");
+    } catch (e) {
+      toast("清除失败：" + e.message, "err");
+    }
+  });
+}
+
+async function testAdspowerConnection() {
+  const button = evtBtn();
+  const pill = $("adspower-status-pill");
+  const { apiUrl, apiKey } = _readAdspowerFormState();
+  const hadUnsaved = _hasUnsavedAdspowerChanges();
+  await withBusy(button, "检测中", async () => {
+    try {
+      const res = await api("/api/external-browsers/adspower/test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          api_url: apiUrl || null,
+          api_key: apiKey || null,
+        }),
+      });
+      let autoSaved = false;
+      if (hadUnsaved) {
+        try {
+          await _persistAdspowerConfig();
+          autoSaved = true;
+        } catch (_) {}
+      }
+      if (pill) {
+        pill.className = "pill active";
+        pill.textContent = "已连接";
+      }
+      toast(
+        autoSaved
+          ? "AdsPower 连接通过，已自动保存接口与 API Key"
+          : (res.message || "AdsPower Local API 连接正常"),
+        "ok",
+      );
+    } catch (e) {
+      if (pill) {
+        pill.className = "pill invalid";
+        pill.textContent = "未连接";
+      }
+      toast("检测失败：" + e.message, "err", 7000);
+    }
+  });
+}
+
+function renderAdspowerProfiles() {
+  const table = $("adspower-profiles-table");
+  if (!table) return;
+  const query = String(($("adspower-profile-search") || {}).value || "").trim().toLowerCase();
+  const rows = ADSPOWER_PROFILES
+    .map(item => ({ item, meta: adspowerProfileDisplay(item) }))
+    .filter(({ meta }) => !query || meta.searchHay.includes(query));
+  table.querySelector("tbody").innerHTML = rows.map(({ item, meta }) => {
+    const boundHtml = (item.bound_accounts || []).map(
+      b => `<span class="pill active" style="margin-right:4px">${esc((typeof PF_NAME !== "undefined" && PF_NAME[b.platform]) || b.platform)} · ${esc(b.nickname)}</span>`
+    ).join("");
+    const safeId = esc(meta.pid);
+    const showSeq = meta.seq && !meta.title.includes(`#${meta.seq}`);
+    const netText = [meta.ipCountry, meta.proxyLabel || meta.ip].filter(Boolean).join(" · ") || "代理由环境内配置";
+    return `<tr>
+      <td>
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+          ${showSeq ? `<span class="pill bare" style="font-family:var(--mono);font-size:11px;font-variant-numeric:tabular-nums">#${esc(meta.seq)}</span>` : ""}
+          <b>${esc(meta.title)}</b>
+          <code style="font-size:11px" title="${safeId}">${esc(meta.shortId)}</code>
+        </div>
+        ${meta.remark && meta.remark !== meta.title ? `<div class="mut" style="font-size:11px;margin-top:2px">${esc(meta.remark)}</div>` : ""}
+        ${boundHtml ? `<div style="margin-top:4px">${boundHtml}</div>` : ""}
+      </td>
+      <td>
+        <div style="font-size:12px">${esc(meta.groupName || "默认分组")}</div>
+        <div class="mut" style="font-size:11px;margin-top:2px">${esc(netText)}</div>
+      </td>
+      <td class="acttd">
+        <button type="button" class="ghost sm" data-ads-import-id="${safeId}" data-ads-import-name="${esc(meta.saveName)}" onclick="importAdspowerAccount(this.dataset.adsImportId, this.dataset.adsImportName, this)">${ic("i-plus")}免扫码导入</button>
+      </td>
+    </tr>`;
+  }).join("") || empty(3, "未匹配到 AdsPower 环境", "i-inbox", "请确认 AdsPower 已创建 SunBrowser 环境或清空搜索词");
+}
+
+async function loadAdspowerProfiles({ silent = false } = {}) {
+  const button = silent ? null : evtBtn();
+  const wrap = $("adspower-profiles-wrap");
+  const pill = $("adspower-status-pill");
+  const pfSel = $("adspower-import-platform");
+  if (!silent && pfSel && typeof PLATFORM === "string" && [...pfSel.options].some(o => o.value === PLATFORM)) {
+    pfSel.value = PLATFORM;
+  }
+  const run = async () => {
+    try {
+      // 若输入框中刚填写了 API Key 或修改了地址但尚未点击「保存」，先自动保存再拉取，避免出现测通后拉取仍报 Require api-key。
+      if (!silent && _hasUnsavedAdspowerChanges()) {
+        await _persistAdspowerConfig();
+      }
+      const res = await api("/api/external-browsers/adspower/profiles?page=1&page_size=100");
+      ADSPOWER_PROFILES = res.profiles || [];
+      if (wrap) wrap.hidden = false;
+      if (pill) {
+        pill.className = "pill active";
+        pill.textContent = `已连接 · ${ADSPOWER_PROFILES.length} 个环境`;
+      }
+      renderAdspowerProfiles();
+      if (!silent) toast(`已读取 ${ADSPOWER_PROFILES.length} 个 AdsPower 环境`, "ok");
+    } catch (e) {
+      if (pill) {
+        pill.className = "pill invalid";
+        pill.textContent = "连接失败";
+      }
+      if (!silent) toast("拉取 AdsPower 环境失败：" + e.message, "err", 7000);
+    }
+  };
+  if (button) await withBusy(button, "拉取中", run);
+  else await run();
+}
+
+async function importAdspowerAccount(profileId, profileName, button) {
+  const pfSel = $("adspower-import-platform");
+  const roleSel = $("adspower-import-role");
+  const platform = (pfSel && pfSel.value) || (typeof PLATFORM === "string" ? PLATFORM : "xhs");
+  const accountRole = (roleSel && roleSel.value) || "publish";
+  await withBusy(button || evtBtn(), "导入中", async () => {
+    try {
+      const res = await api("/api/external-browsers/adspower/import-account", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          profile_id: profileId,
+          profile_name: profileName || "",
+          platform,
+          account_role: accountRole,
+        }),
+      });
+      const acc = res.account || {};
+      toast(`已免扫码导入 AdsPower 账号：${acc.nickname || profileId}`, "ok", 6000);
+      await Promise.all([
+        refreshAccounts(),
+        loadAdspowerProfiles({ silent: true }),
+      ]);
+      window.dispatchEvent(new Event("creatorhub:matrix:refresh"));
+    } catch (e) {
+      toast("导入失败：" + e.message, "err", 8000);
+    }
+  });
+}
+
 async function refreshBrowserRuntimes() {
+  refreshAdspowerPanel();
   const table = $("runtime-table");
   if (!table) return;
   try {
@@ -588,6 +957,7 @@ async function refreshBrowserRuntimes() {
           </div>
           <div class="mut" style="font-size:11px;margin-top:3px">版本 ${esc(runtime.version || "未知")} · ${esc(runtime.runtime_id)}</div>
           <div class="mut" style="font-size:11px;margin-top:3px;word-break:break-all"><code>${esc(runtime.executable_path)}</code></div>
+          ${runtime.compat_note ? `<div style="font-size:11px;margin-top:3px;color:var(--warn,#d97706)">${esc(runtime.compat_note)}</div>` : ""}
           ${runtime.last_error ? `<div style="font-size:11px;margin-top:3px;color:var(--danger)">${esc(runtime.last_error)}</div>` : ""}
         </td>
         <td class="acttd">
@@ -650,8 +1020,12 @@ async function testBrowserRuntime(runtimeId) {
   await withBusy(button, "测试中", async () => {
     try {
       const result = await api(`/api/browser-runtimes/${encodeURIComponent(runtimeId)}/test`, { method: "POST" });
-      toast(`内核启动正常：${result.user_agent || runtimeId}`, "ok", 7000);
-    } catch (e) { toast("内核测试失败：" + e.message, "err", 7000); }
+      const readback = result.canvas_readback_ok
+        ? (result.webgl_readback_ok === false ? "Canvas 正常 / WebGL 受限" : "Canvas/WebGL 读回正常")
+        : "Canvas 读回异常";
+      const extras = [readback, result.compat_note || ""].filter(Boolean).join(" · ");
+      toast(`内核启动正常（${extras}）：${result.user_agent || runtimeId}`, "ok", 8000);
+    } catch (e) { toast("内核测试失败：" + e.message, "err", 8000); }
     await refreshBrowserRuntimes();
   });
 }
@@ -694,7 +1068,10 @@ async function deleteBrowserRuntime(runtimeId) {
 function uiFingerprintEditor(account, fp, options = {}) {
   const preLogin = Boolean(options.preLogin);
   const disabled = new Set(fp.disable_spoofing || []);
-  const runtimeVersion = String((account.environment || {}).runtime_version || "");
+  const env = account.environment || {};
+  const compatDisabled = new Set(fp.compat_auto_disable_spoofing || env.compat_auto_disable_spoofing || []);
+  const compatNote = String(fp.compat_note || env.compat_note || "");
+  const runtimeVersion = String(env.runtime_version || fp.runtime_version || "");
   const runtimeMajor = Number(runtimeVersion.split(".")[0]) || 0;
   const gpuCustomSupported = runtimeMajor >= 139 && runtimeMajor < 144;
   const modeButtons = (name, options, current) => `<div class="fp-segment" data-fp-mode="${esc(name)}" role="group">` +
@@ -705,7 +1082,10 @@ function uiFingerprintEditor(account, fp, options = {}) {
     const options = [{ value: "random", label: "随机" }];
     if (custom) options.push({ value: "custom", label: "自定义", disabled: !gpuCustomSupported });
     options.push({ value: "off", label: "关闭" });
-    return `<div class="fp-config-row"><div><b>${esc(label)}</b><span>每个账号使用稳定且不同的取值</span></div>${modeButtons(name, options, current)}</div>`;
+    const desc = (name === "canvas" && compatDisabled.has("canvas"))
+      ? "当前 150 内核已自动启用防崩保护（启动时自动附加 --disable-spoofing=canvas）"
+      : "每个账号使用稳定且不同的取值";
+    return `<div class="fp-config-row"><div><b>${esc(label)}</b><span>${esc(desc)}</span></div>${modeButtons(name, options, current)}</div>`;
   };
   const platformMode = fp.platform ? "custom" : "auto";
   const brandMode = fp.brand ? "custom" : "auto";
@@ -726,6 +1106,7 @@ function uiFingerprintEditor(account, fp, options = {}) {
           <div><span>设备类型</span><b>桌面设备</b></div>
           <div><span>指纹编号</span><b>${esc(fp.fingerprint_id || "-")}</b></div>
         </div>
+        ${compatNote ? `<div class="hint" style="margin:0 0 12px">${esc(compatNote)}</div>` : ""}
         <div class="fp-settings">
           <div class="fp-config-row"><div><b>操作系统</b><span>影响 navigator.platform 与 Client Hints</span></div>${modeButtons("platform", [{value:"auto",label:"自动"},{value:"custom",label:"自定义"}], platformMode)}</div>
           <div class="form-grid fp-mode-fields" data-fp-custom="platform">
@@ -735,7 +1116,7 @@ function uiFingerprintEditor(account, fp, options = {}) {
           <div class="fp-config-row"><div><b>浏览器品牌与版本</b><span>影响 User-Agent 与 UA Data</span></div>${modeButtons("brand", [{value:"auto",label:"自动"},{value:"custom",label:"自定义"}], brandMode)}</div>
           <div class="form-grid fp-mode-fields" data-fp-custom="brand">
             <div class="form-field"><label for="fp-edit-brand">浏览器品牌</label><input id="fp-edit-brand" value="${esc(fp.brand || "")}" placeholder="Chrome / Edge"></div>
-            <div class="form-field"><label for="fp-edit-brand-version">浏览器版本</label><input id="fp-edit-brand-version" value="${esc(fp.brand_version || "")}" placeholder="例如 148.0.0.0"></div>
+            <div class="form-field"><label for="fp-edit-brand-version">浏览器版本</label><input id="fp-edit-brand-version" value="${esc(fp.brand_version || "")}" placeholder="例如 150.0.0.0"></div>
           </div>
           ${fp.actual_ua ? `<div class="fp-readonly"><span>User Agent</span><code>${esc(fp.actual_ua)}</code></div>` : ""}
           <div class="fp-config-row"><div><b>语言</b><span>可跟随来源 IP 自动匹配</span></div>${modeButtons("language", [{value:"auto",label:"跟随 IP"},{value:"custom",label:"自定义"}], fp.language_mode || "auto")}</div>
@@ -745,7 +1126,7 @@ function uiFingerprintEditor(account, fp, options = {}) {
           </div>
           <div class="fp-config-row"><div><b>时区</b><span>可跟随来源 IP 匹配 IANA 时区</span></div>${modeButtons("timezone", [{value:"auto",label:"跟随 IP"},{value:"custom",label:"自定义"}], fp.timezone_mode || "auto")}</div>
           <div class="fp-mode-fields" data-fp-custom="timezone"><div class="form-field"><label for="fp-edit-timezone">IANA 时区</label><input id="fp-edit-timezone" value="${esc(fp.timezone || "Asia/Shanghai")}"></div></div>
-          <div class="fp-config-row"><div><b>WebRTC</b><span>隐藏模式阻止非代理 UDP 暴露本机 IP</span></div>${modeButtons("webrtc", [{value:"conceal",label:"隐藏"},{value:"allow",label:"允许"}], fp.webrtc_mode || "conceal")}</div>
+          <div class="fp-config-row"><div><b>WebRTC</b><span>隐藏模式阻止非代理 UDP 暴露真实 IP（推荐）；禁用模式同时屏蔽页面 WebRTC 与设备枚举接口</span></div>${modeButtons("webrtc", [{value:"conceal",label:"隐藏"},{value:"disable",label:"禁用"},{value:"allow",label:"允许"}], fp.webrtc_mode || "conceal")}</div>
           <div class="fp-config-row"><div><b>地理位置权限</b><span>控制网站读取浏览器定位的权限</span></div>${modeButtons("geo-permission", [{value:"ask",label:"询问"},{value:"allow",label:"允许"},{value:"deny",label:"禁止"}], fp.geolocation_permission || "allow")}</div>
           <div class="fp-config-row"><div><b>地理位置数据</b><span>可跟随来源 IP 自动生成坐标</span></div>${modeButtons("location", [{value:"auto",label:"跟随 IP"},{value:"custom",label:"自定义"}], fp.location_mode || "auto")}</div>
           <div class="form-grid fp-mode-fields" data-fp-custom="location">
@@ -883,6 +1264,10 @@ function uiFingerprintEditor(account, fp, options = {}) {
 async function manageFingerprint(id) {
   const account = findAnyAccount(id);
   if (!account) return;
+  if (account.browser_backend === "adspower") {
+    toast("该账号已绑定 AdsPower 独立环境，硬件指纹与 WebRTC 由 AdsPower 内核托管，请在 AdsPower 客户端中修改环境配置", "info", 6000);
+    return;
+  }
   let current;
   try { current = await api(`/api/accounts/${id}/fingerprint`); }
   catch (e) { toast("读取指纹失败:" + e.message, "err"); return; }

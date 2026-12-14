@@ -25,8 +25,6 @@ from app.db import get_session
 from app.logging_setup import sanitize_log_text
 from app.models import AccountRiskState, AccountWork, DouyinAccount, FollowEdge, MonitorTarget
 from app.platforms.douyin.open_cli import cleanup_account_cli_auth, read_account_cli_meta
-from app.platforms.rednote import has_web_session as rednote_has_web_session
-from app.platforms.xhs import has_creator_cookies
 from app.progress_hub import progress_hub
 from app.risk import OperationKind, RiskController
 from app.services import account_profiles as account_profiles_service
@@ -35,6 +33,7 @@ from app.services import login_flows as login_flows_service
 from app.services import login_sessions as login_sessions_service
 from app.services import proxies as proxies_service
 from app.services.session_keepalive import inspect_session_expiry
+from app.services.task_rules import has_collection_session, has_monitor_session, has_publish_session
 from app.transport_matrix import resolve_transport
 
 router = APIRouter()
@@ -194,21 +193,11 @@ async def list_accounts(platform: str | None = None):
                 except Exception:
                     environment = None
                     environment_check = None
-            has_creator = (
-                bool(a.creator_storage_state)
-                or (a.platform in ("kuaishou", "douyin", "shipinhao", "tiktok", "bilibili", "rednote", "instagram", "twitter", "facebook", "youtube")
-                    and bool(a.storage_state))
-                or (a.platform == "xhs" and has_creator_cookies(a.storage_state))
-            )
-            has_read_login = (
-                account_profiles_service._xhs_has_read_login_state(a.storage_state)
-                if a.platform == "xhs"
-                else rednote_has_web_session(a.storage_state)
-                if a.platform == "rednote"
-                else bool(a.storage_state)
-            )
+            has_creator = has_publish_session(a)
+            has_read_login = has_collection_session(a)
             out.append({
                 "id": a.id, "platform": a.platform, "nickname": a.nickname, "status": a.status,
+                "login_revision": a.login_revision,
                 "alias": a.alias or "",
                 "group_name": a.group_name or "",
                 "tags": _parse_account_tags(a.tags),
@@ -223,6 +212,8 @@ async def list_accounts(platform: str | None = None):
                 "gender": a.gender,
                 "has_creator": has_creator,
                 "has_read_login": has_read_login,
+                "has_publish_session": has_creator,
+                "has_monitor_session": has_monitor_session(a),
                 "open_cli_authorized": bool(cli_meta.get("logged_in")),
                 "open_cli_open_id": str(cli_meta.get("open_id") or ""),
                 "open_cli_capabilities": dict(cli_meta.get("capabilities") or {}),
@@ -249,12 +240,16 @@ async def list_accounts(platform: str | None = None):
                     and total_proxy_counts.get(normalize_proxy(a.proxy), 0) > 1
                     and same_pf_proxy_counts.get((a.platform, normalize_proxy(a.proxy)), 0) <= 1
                 ),
-                "proxy_warnings": inspect_account_proxy_risk(
-                    s,
-                    platform=a.platform,
-                    proxy_url=a.proxy or "",
-                    exclude_account_id=a.id,
-                    candidate_exit_ip=a.exit_ip or "",
+                "proxy_warnings": (
+                    []
+                    if str(a.browser_backend or "").strip().lower() == "adspower"
+                    else inspect_account_proxy_risk(
+                        s,
+                        platform=a.platform,
+                        proxy_url=a.proxy or "",
+                        exclude_account_id=a.id,
+                        candidate_exit_ip=a.exit_ip or "",
+                    )
                 ),
                 "exit_ip": a.exit_ip,
                 "exit_country": a.exit_country,
@@ -268,6 +263,8 @@ async def list_accounts(platform: str | None = None):
                 "identity_mode": a.identity_mode,
                 "browser_backend": a.browser_backend,
                 "browser_runtime_id": a.browser_runtime_id,
+                "external_profile_id": a.external_profile_id or "",
+                "external_profile_name": a.external_profile_name or "",
                 "fingerprint_id": (a.fp_seed or "")[:12],
                 "fingerprint_ip": a.fp_source_ip,
                 "fingerprint_country": a.fp_country,
@@ -323,13 +320,25 @@ async def account_browser_environment(account_id: int):
 def _account_fingerprint_payload(account: DouyinAccount) -> dict:
     effective_traits = {}
     effective_ua = account.ua or ""
+    compat_auto_disabled: list[str] = []
+    compat_note = ""
+    compat_warnings: list[str] = []
     if app_runtime.browser is not None:
         try:
             ident = app_runtime.browser.identity_for(account)
             effective_traits = resolve_effective_fingerprint_traits(ident)
             effective_ua = app_runtime.browser.direct_request_user_agent(ident)
+            snap = app_runtime.browser.environment_snapshot(ident, headless=False)
+            compat_auto_disabled = list(
+                snap.get("compat_auto_disable_spoofing") or [])
+            compat_note = str(snap.get("compat_note") or "")
+            compat_warnings = list(snap.get("compat_warnings") or [])
         except Exception:
             effective_traits = {}
+    user_disabled = [
+        value for value in account.fp_disable_spoofing.split(",") if value
+    ]
+    effective_disabled = list(dict.fromkeys([*user_disabled, *compat_auto_disabled]))
     return {
         "account_id": account.id,
         "fingerprint_id": (account.fp_seed or "")[:12],
@@ -363,8 +372,11 @@ def _account_fingerprint_payload(account: DouyinAccount) -> dict:
         "effective_ua": effective_ua,
         "gpu_vendor": account.fp_gpu_vendor,
         "gpu_renderer": account.fp_gpu_renderer,
-        "disable_spoofing": [
-            value for value in account.fp_disable_spoofing.split(",") if value],
+        "disable_spoofing": user_disabled,
+        "effective_disable_spoofing": effective_disabled,
+        "compat_auto_disable_spoofing": compat_auto_disabled,
+        "compat_note": compat_note,
+        "compat_warnings": compat_warnings,
         "language_mode": account.fp_language_mode,
         "timezone_mode": account.fp_timezone_mode,
         "viewport_mode": account.fp_viewport_mode,
@@ -377,6 +389,8 @@ def _account_fingerprint_payload(account: DouyinAccount) -> dict:
                          if account.fp_generated_at else None),
         "browser_backend": account.browser_backend,
         "browser_runtime_id": account.browser_runtime_id,
+        "external_profile_id": account.external_profile_id or "",
+        "external_profile_name": account.external_profile_name or "",
         "exit_ip": account.exit_ip,
         "ip_matches_exit": bool(
             account.fp_source_ip and account.exit_ip
@@ -512,6 +526,8 @@ async def generate_account_fingerprint_from_ip(account_id: int):
 class AccountBrowserBackendIn(BaseModel):
     browser_backend: str
     browser_runtime_id: str = ""
+    external_profile_id: str = ""
+    external_profile_name: str = ""
 
 
 @router.put("/api/accounts/{account_id}/browser-backend")
@@ -522,8 +538,12 @@ async def set_account_browser_backend(
         raise HTTPException(503, "浏览器未就绪")
     requested = str(body.browser_backend or "").strip().lower()
     runtime_id = str(body.browser_runtime_id or "").strip()
+    external_profile_id = str(body.external_profile_id or "").strip()
+    external_profile_name = str(body.external_profile_name or "").strip()[:120]
     if requested not in ACCOUNT_BROWSER_BACKENDS:
         raise HTTPException(400, "浏览器后端取值无效")
+    if requested == "adspower" and not external_profile_id:
+        raise HTTPException(400, "切换至 AdsPower 时必须选择或填写一个 AdsPower 环境 ID")
     status = browser_runtimes_service._browser_backend_status(requested, runtime_id)
     if not status["available"]:
         raise HTTPException(
@@ -533,6 +553,20 @@ async def set_account_browser_backend(
         account = session.get(DouyinAccount, account_id)
         if account is None:
             raise HTTPException(404, "账号不存在")
+        if requested == "adspower":
+            conflict = session.exec(
+                select(DouyinAccount).where(
+                    DouyinAccount.id != account_id,
+                    DouyinAccount.platform == account.platform,
+                    DouyinAccount.browser_backend == "adspower",
+                    DouyinAccount.external_profile_id == external_profile_id,
+                )
+            ).first()
+            if conflict is not None:
+                raise HTTPException(
+                    409,
+                    f"AdsPower 环境 {external_profile_name or external_profile_id} 已绑定给同平台账号「{conflict.nickname or conflict.id}」，请为每个同平台账号使用独立环境防关联",
+                )
 
     # A user-held headed context owns the same profile and must be released
     # before switching its runtime executable.
@@ -550,6 +584,10 @@ async def set_account_browser_backend(
         account.browser_backend = requested
         account.browser_runtime_id = (
             runtime_id if requested == "fingerprint_chromium" else "")
+        account.external_profile_id = (
+            external_profile_id if requested == "adspower" else "")
+        account.external_profile_name = (
+            external_profile_name if requested == "adspower" else "")
         session.add(account)
         session.commit()
         session.refresh(account)
@@ -561,6 +599,8 @@ async def set_account_browser_backend(
         "ok": True,
         "browser_backend": requested,
         "browser_runtime_id": identity.browser_runtime_id,
+        "external_profile_id": identity.external_profile_id,
+        "external_profile_name": identity.external_profile_name,
         "effective_backend": status["name"],
         "environment": environment,
     }
@@ -656,6 +696,7 @@ async def refresh_account_profile(account_id: int):
         if not acc:
             raise HTTPException(404, "账号不存在")
         state = acc.storage_state or acc.creator_storage_state
+        login_revision = acc.login_revision
         platform = acc.platform
         creator_state = acc.creator_storage_state or ""
         profile_transport = (resolve_transport(
@@ -674,7 +715,7 @@ async def refresh_account_profile(account_id: int):
 
     async def _refresh_profile():
         return await account_profiles_service._enrich_account_profile(
-            account_id, state, detailed=True)
+            account_id, state, detailed=True, expected_revision=login_revision)
 
     res, outcome = await account_profiles_service._run_account_read(
         account_id, OperationKind.READ_LIGHT,
@@ -697,26 +738,17 @@ async def refresh_account_profile(account_id: int):
         )
     with get_session() as s:
         acc = s.get(DouyinAccount, account_id)
-        has_read_login = (
-            account_profiles_service._xhs_has_read_login_state(acc.storage_state)
-            if acc and acc.platform == "xhs"
-            else rednote_has_web_session(acc.storage_state)
-            if acc and acc.platform == "rednote"
-            else bool(acc and acc.storage_state)
-        )
-        has_creator_login = bool(acc and (
-            acc.creator_storage_state
-            or (acc.platform in ("kuaishou", "douyin", "shipinhao", "tiktok", "bilibili", "rednote", "instagram", "twitter", "facebook", "youtube")
-                and acc.storage_state)
-            or (acc.platform == "xhs" and has_creator_cookies(acc.storage_state))
-        ))
+        has_read_login = bool(acc and has_collection_session(acc))
+        has_creator_login = bool(acc and has_publish_session(acc))
         return {"ok": True, "nickname": acc.nickname, "platform": acc.platform,
                 "douyin_id": acc.douyin_id, "sec_uid": acc.sec_uid,
                 "status": acc.status,
-                "login_scope": ("creator" if platform in ("xhs", "rednote") and creator_state and not has_read_login
+                "login_scope": ("creator" if platform in ("xhs", "rednote", "kuaishou") and creator_state and not has_read_login
                                   else "read"),
                 "has_read_login": has_read_login,
                 "has_creator": has_creator_login,
+                "has_publish_session": has_creator_login,
+                "has_monitor_session": has_monitor_session(acc),
                 "last_keepalive_at": (acc.last_keepalive_at.isoformat() if acc.last_keepalive_at else None),
                 "last_cookie_refresh_at": (
                     acc.last_cookie_refresh_at.isoformat() if acc.last_cookie_refresh_at else None),
@@ -799,10 +831,20 @@ async def relogin_start(account_id: int, scope: str = "auto"):
         requested_scope = str(scope or "auto").strip().lower()
         if requested_scope not in {"auto", "read", "creator"}:
             raise HTTPException(400, "登录范围取值无效")
-        if platform in ("xhs", "rednote") and requested_scope != "auto":
-            is_creator = requested_scope == "creator"
+        if platform in ("xhs", "rednote", "kuaishou", "douyin"):
+            if requested_scope != "auto":
+                is_creator = requested_scope == "creator"
+            elif platform == "xhs" and acc.xhs_read_expired != acc.xhs_creator_expired:
+                is_creator = acc.xhs_creator_expired
+            elif platform in ("rednote", "kuaishou"):
+                # 快手与海外小红书主站扫码即可同时支持读取与发布，仅在账号完全没有主站态
+                # （纯创作者登录账号）时，auto 才回落到创作者中心登录。
+                is_creator = bool(acc.creator_storage_state) and not bool(acc.storage_state)
+            else:
+                is_creator = bool(acc.creator_storage_state)
         else:
-            is_creator = bool(acc.creator_storage_state) and not bool(acc.storage_state) if platform == "rednote" else bool(acc.creator_storage_state)
+            # 其余平台均为单一会话登录，统一走主登录流程以同步更新 storage_state 与 creator_storage_state。
+            is_creator = False
 
     reused = await login_sessions_service._reuse_or_reject_interactive_login(
         platform, is_creator, account_id)
@@ -817,12 +859,18 @@ async def relogin_start(account_id: int, scope: str = "auto"):
         # 重登会清空旧认证 Cookie；完成扫码校验前账号不应继续显示“正常”。
         other_scope_available = (
             platform == "xhs" and (
-                (not is_creator and bool(acc.creator_storage_state))
-                or (is_creator and account_profiles_service._xhs_has_read_login_state(acc.storage_state))
+                (not is_creator and has_publish_session(acc))
+                or (is_creator and has_collection_session(acc))
             )
         )
         if not other_scope_available:
             acc.status = "invalid"
+        if platform == "xhs":
+            if is_creator:
+                acc.xhs_creator_expired = True
+            else:
+                acc.xhs_read_expired = True
+        acc.login_revision += 1
         s.add(acc)
         s.commit()
     task_id = uuid.uuid4().hex

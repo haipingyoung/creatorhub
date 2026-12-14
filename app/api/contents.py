@@ -3,20 +3,22 @@ from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 import asyncio
 import json
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, Response
-from pydantic import BaseModel, StrictInt
+from pydantic import BaseModel, Field as PydanticField, StrictInt
 from sqlalchemy import func, or_
 from sqlmodel import select
 
 from app import runtime as app_runtime
 from app.db import get_session
 from app.models import ContentRecord, DouyinAccount, MonitorTarget
-from app.platforms.xhs import has_creator_cookies
+from app.services.task_rules import has_publish_session
+from app.services.publish_rules import check_visibility
 from app.services import contents as contents_service
 from app.services import metadata as metadata_service
 from app.services import share_downloads as share_downloads_service
@@ -377,6 +379,8 @@ def _delete_content_files(rec: ContentRecord):
 
 @router.delete("/api/contents/{cid}")
 async def del_content(cid: int, with_file: bool = True):
+    if app_runtime.engine is not None and hasattr(app_runtime.engine, "cancel_content_download"):
+        await app_runtime.engine.cancel_content_download(cid, clear_error=False)
     removed = 0
     with get_session() as s:
         rec = s.get(ContentRecord, cid)
@@ -390,6 +394,9 @@ async def del_content(cid: int, with_file: bool = True):
 
 @router.post("/api/contents/batch-delete")
 async def batch_del_contents(body: contents_service.IdsIn):
+    for cid in body.ids:
+        if app_runtime.engine is not None and hasattr(app_runtime.engine, "cancel_content_download"):
+            await app_runtime.engine.cancel_content_download(int(cid), clear_error=False)
     deleted = removed = 0
     with get_session() as s:
         for cid in body.ids:
@@ -416,6 +423,8 @@ class RepostIn(BaseModel):
     visibility: str = "public"           # 抖音:public | friends | private
     allow_save: bool = True              # 抖音:是否允许他人保存
     media_order: list[StrictInt] | None = None  # 剔除/调序后保留的图片原始序号(按新顺序);None=全部原序
+    location: str = ""                   # 视频号:位置 POI(可选)
+    channels_options: dict[str, Any] = PydanticField(default_factory=dict)  # 视频号扩展参数(合集/剧集/小程序/公众号链接等)
 
 
 async def _repost_content(cid: int, body: RepostIn, target_platform: str, request: Request = None):
@@ -433,24 +442,36 @@ async def _repost_content(cid: int, body: RepostIn, target_platform: str, reques
             acc = s.get(DouyinAccount, body.account_id)
             if not acc or acc.platform != target_platform:
                 raise HTTPException(400, "请选择与目标平台匹配的已登录账号")
-            if target_platform == "rednote":
-                if not (acc.creator_storage_state or acc.storage_state):
-                    raise HTTPException(400, "请先在账号页完成登录")
-            elif target_platform in ("douyin", "shipinhao", "kuaishou", "tiktok", "bilibili", "instagram", "twitter", "facebook", "youtube"):
-                if not (acc.creator_storage_state or acc.storage_state or acc.cookie):
-                    raise HTTPException(400, "请先在账号页完成登录")
-            elif not (acc.creator_storage_state or has_creator_cookies(acc.storage_state)):
-                raise HTTPException(400, "请先完成小红书扫码登录或创作者登录")
+            if not body.save_as_draft and acc.status != "active":
+                raise HTTPException(400, "所选账号登录态已失效，请先重新登录或更换账号（可先暂存本地草稿）")
+            if (acc.account_role or "").strip().lower() == "crawler" or not has_publish_session(acc):
+                raise HTTPException(400, "请选择具备发布权限且已完成发布授权的账号")
+            try:
+                check_visibility(target_platform, body.visibility, None)
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
             cover_path = _validate_cover_path(body.cover_path)
             publish_action = _norm_publish_action(body.publish_action)
+            channels_opts: dict[str, Any] = {}
+            if target_platform == "shipinhao":
+                from app.platforms.channels.options import validate_channels_options
+                channels_opts, ch_err = validate_channels_options(
+                    body.channels_options,
+                    media_type="video" if rec.media_type == "video" else "images",
+                    allow_incomplete_for_draft=bool(body.save_as_draft),
+                )
+                if ch_err:
+                    raise HTTPException(422, ch_err)
             try:
                 tid = app_runtime.engine.create_relay_publish(
                     cid, body.account_id, target_platform=target_platform,
                     title=body.title, desc=body.desc, topics=body.topics,
+                    location=body.location,
+                    channels_options=channels_opts,
                     cover_path=cover_path,
                     publish_action=publish_action,
                     save_as_draft=bool(body.save_as_draft),
-                    visibility=body.visibility if body.visibility in ("public", "friends", "private") else "public",
+                    visibility=body.visibility,
                     allow_save=bool(body.allow_save), media_order=body.media_order,
                     scheduled_at=metadata_service._parse_when(body.scheduled_at, acc.timezone_id), session=s)
             except ValueError as exc:

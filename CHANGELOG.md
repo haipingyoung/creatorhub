@@ -2,6 +2,133 @@
 
 此处记录各版本的用户可见变化；是否已经发布，以 GitHub Releases 中的正式安装包为准。
 
+## [0.12.0]
+
+### 全 11 平台首页个性化推荐流采集与选题洞察
+
+- **十一平台首页推荐流采集引擎（`app/engine/feed_fetch.py`、`app/engine/feed_watches.py`、`app/engine/feed_downloads.py`、`app/api/feed_collections.py`、`frontend/matrix/feed-collections.jsx`）**：新增覆盖抖音、小红书、海外小红书、快手、视频号、TikTok、哔哩哔哩、Instagram、X (Twitter)、Facebook 与 YouTube 全 11 平台的首页个性化推荐流采集，支持手动单次与定时低频任务、每日次数上限、遇验证/风控即停及发布主号物理隔离；微信视频号新增本机桌面微信代理原生通道（`FinderPcFlow` / `FinderGetRecommend` / `FinderStream`）与系统代理接管检测，支持刷视频号时零风控被动捕获入库。
+- **多账号去重发现、采下分离与选题洞察（`app/engine/feed_insights.py`、`app/reporting.py`）**：同一作品被多个账号刷到时自动合并去重并独立记录各账号发现上下文（`FeedDiscovery`），默认仅采集元数据、按需单条或批量下载媒体，支持一键导出 Excel 报表与一键转入「作品增长监控」；内置选题洞察看板，自动聚合热词与 `#话题` 热度榜、多账号共现爆款信号、高收藏干货/高讨论度筛选、账号与分组画像对照、多号重叠率（Jaccard）及视频时长分布。
+
+### 作品播放量 / 点赞量增长监控、多作品对比与账号健康收口
+
+- **全 11 平台作品增长监控与多维防误报预警（`app/api/growth_watches.py`、`app/engine/growth_fetch.py`、`app/engine/growth_eval.py`、`app/engine/growth_watches.py`、`frontend/matrix/growth-monitor.jsx`）**：新增「增长监控」中心，支持「已登录本账号近期作品」「创作者主页近期作品」「指定单条作品链接」三种范围，按周期追踪播放量、点赞量、评论数、收藏数与分享数五维历史快照，按平台标注指标能力并支持深度详情补全（YouTube 详情赞评、B 站稿件点赞/收藏/转发、小红书创作平台观看数与审核状态）；支持累计达到、滑动时间窗新增（15 分钟–7 天）、每小时增速与单次新增四类预警规则（跨超长断档自动跳过防误报，支持单作品里程碑去重、冷却期与同轮合并推送），并同步新增 `work_growth` 通知事件与 `work.growth_alert` Webhook 事件。
+- **多作品同屏趋势对比、自有账号健康收口与多格式报表导出（`app/reporting.py`）**：支持单作品历史曲线及最多 5 条作品同屏趋势对比；新增自有账号「作品健康（持续 0 播 / 违规下架 / 限流）与增长监控」统一收口视图与一键接入能力；支持导出全局增长汇总 Excel、单任务 4-Sheet 深度分析 Excel 及单作品 UTF-8 BOM 时序 CSV。
+
+### 统一列表分页、侧栏角标即时同步与跨平台抓取 / 锁序修复
+
+- **侧栏角标即时同步与全站统一分页（`app/api/workbench.py`、`frontend/ui/primitives.jsx`、`frontend/app/16-autocomment-queue-boot.js`）**：新增 `/api/nav-badges` 聚合接口与前端首屏/切换平台角标即时同步，解决未点进标签页时不显示任务数量及跨平台串数问题；统一为首页推荐流、增长监控、汇总预览库、视频二创工程/任务与资产库补齐分页组件（`RichPager`），并优化 4 列卡片与长标题展示布局。
+- **跨平台指标抓取与并发锁序修复（`app/browser/*_fetcher.py`、`app/platforms/youtube/extract.py`、`app/engine/monitor.py`）**：修复 YouTube 繁体「萬」播放量数值缩水、`lockupViewModel` 作者名缺失、`/youtubei/v1/next` 赞评补齐与直播无评论区分辨；修复 TikTok/YouTube 导航返回值误判、Instagram Reels 拦截以及快手、B 站、视频号与 X (Twitter) 指标抓取异常；修复账号浏览器窗口开启期间推荐流采集等锁卡死与 `_operation_guard` 锁序阻塞问题，并将异常提示「打开平台页」改为打开对应账号独立浏览器环境。
+
+### 全平台失效账号拦截加固与评论监控通知增强
+
+- **全平台失效账号风控与采集监控拦截修复（`app/risk.py`、`app/api/monitors.py`、`app/api/comments.py`、`app/api/danmaku.py`、`app/api/comment_rules.py`、`app/engine/*`）**：修复关闭全局风控开关时失效账号绕过登录态校验继续执行任务的问题，在主页监控、评论监控、弹幕监控、自动评论、增长监控、关键词采集、发布及私信等全平台接口与后台调度中统一拦截失效/缺失账号；前端监控与观察列表补齐「账号失效 / 账号已删 / 未绑账号」状态标签与拦截计数提示。
+- **评论监控通知全渠道附带作品 ID 与结构化 Webhook 载荷（`app/engine/download_jobs.py`、`app/engine/comment_watches.py`）**：飞书、钉钉、Bark、Telegram 评论监控通知正文默认附带作品 ID（多作品场景逐条标注 `[作品ID]`），并在 Webhook 载荷中补充 `aweme_id`、`work_ids`、`work_desc`、`target_name`、`new_count`、`platform` 与 `watch_id` 结构化字段。
+
+### 文档展示、内置公告、客户端健康检查与升级说明
+
+- **双语 README、指南配图与站点 SEO 升级（`README.md`、`README_EN.md`、`guide/index.html`、`preview/build_preview.py`、`assets/`）**：全面升级中英文 README 与深浅双色架构横幅，更新全套产品截图、新增 AdsPower 赞助商展示，并为 GitHub Pages 在线预览与使用指南补齐 Open Graph / Twitter Card / JSON-LD、`sitemap.xml`、`robots.txt`、`social-preview.png` 及搜索引擎所有权验证文件。
+- **内置系统公告、客户端健康检查与静态在线预览兼容**：同步更新内置系统公告至 `v0.12.0`（`seq=4`）并重新构建前端与桌面端资源；补齐桌面增量更新健康检查对作品增长监控与预警引擎、全 11 平台推荐流采集与选题洞察、侧栏角标聚合接口、增长/推荐流报表导出及评论通知作品 ID 组装的校验，并完善静态在线预览的增长监控、多作品趋势对比、账号健康收口与推荐流演示兼容；v0.2.0 及以上 Windows 客户端可在启动中心检查更新，请先完成正在运行的任务，安装后手动启动服务。
+
+## [0.11.0]
+
+### 视频二创 AI 生图/生视频、API 无限画布与持久化资产库
+
+- **多厂商 AI 生图 / 生视频统一引擎（`app/remix/mediagen.py`、`app/remix/config.py`、`app/api/remix.py`）**：原生接入即梦 AI 视觉官方（AK/SK V4 签名，免装 SDK）、即梦 / 火山方舟 Seedance（2.0 / 2.5 / 1.5）与 Seedream、MiniMax 海螺视频 H3（768P / 2K、音画同构与多模态参考）及 `image-01`、快手可灵 Kling（纯标准库 HS256 JWT AK/SK 鉴权，兼容单 Bearer 中转），以及 New-API / DMXAPI / AiHubMix / OpenAI Videos 等聚合中转网关；内置 SHA-256 防误扣费缓存、SSE 实时进度推送、自动抽取首帧缩略图与尾帧衔接锚点，并支持服务重启后单点刷新拉取远端已完成视频而免重复扣费。
+- **节点式 API 无限画布工作流（`frontend/matrix/remix-canvas.jsx`、`frontend/matrix/remix-gen-modal.jsx`）**：新增即梦/TapNow 风格的节点式画布编排，支持全局画风总纲、主体/产品参考图、分镜视频生成节点（支持上一镜尾帧衔接下一镜首帧）与合片输出节点拖拽连线，完整实现画布与 `RemixSpec` 分镜工程双向同步、批量分镜生成、AI 提示词优化与全新配置面板交互体验。
+- **持久化角色 / 产品 / 场景资产库与两段式出片（`frontend/matrix/remix-asset-vault-modal.jsx`、`RemixAsset`）**：新增跨工程复用的角色、产品与场景资产库（支持本地上传或 AI 直接生成标准定妆参考图，绑定外貌描述 DNA 与专属音色），可在无限画布中跨镜复用锁定主体一致性，并支持「先出首帧关键帧 → 再图生视频」两段式可控出片。
+
+### AdsPower 指纹浏览器接入与独立页签 / SSE / Windows 断连稳定性加固
+
+- **接入 AdsPower 指纹浏览器并移除比特浏览器（`app/browser/adspower.py`、`app/adspower_settings.py`、`app/api/browser_runtimes.py`）**：在「账号管理 → 浏览器内核」全面切换为 AdsPower Local API 集成，支持配置接口地址、可选 API Key 与空闲自动关闭，一键检测连通、搜索筛选环境列表、免扫码接管导入十一平台账号与多账号托管（自动识别并提示暂不支持 Firefox 内核环境），继续严格遵循不注入指纹 / 不覆写 Emulation / 不回滚 Cookie 三不原则；同步移除旧版比特浏览器模块与配置残留。
+- **独立页签优化、SSE 连接池限流与 Windows 断连防崩（`app/api/progress.py`、`app/api/messages.py`、`app/services/lifecycle.py`）**：优化工作台独立页签交互；为全局实时进度 SSE 流与私信实时 SSE 流新增单客户端并发上限（最多保留 2 条，超额旧流自动 `superseded` 退出），彻底避免浏览器同源 6 连接上限被多标签占满导致常规 API 卡死；在 Windows 下为 `asyncio` Proactor 传输安装安全断连关闭补丁与异常守卫，消除客户端断开引发的 `WinError 10054 / 10053` 刷屏报错与句柄泄漏。
+
+### 全站 Apple HIG + Liquid Glass 视觉与流体弹簧动效体系
+
+- **液态玻璃分层与流体弹簧动效统一推广（`DESIGN.md`、`app/web/appearance.css`、`app/web/workbench.css`、`frontend/ui/motion.js`、`frontend/desktop/style.css`）**：建立项目 `DESIGN.md` 设计规范，将去重框低对比细线、顶部镜面高光、Inset Grouped 分组与 `--spring-sheet` / `--spring-pop` 流体弹簧动效全面覆盖至主工作台、基础控件、抽屉弹窗、AI 助手浮窗及桌面启动中心外壳，同时完整保留十一平台品牌主题色体系，并兼容 `prefers-reduced-motion` 与降低透明度模式。
+- **多视口适配与交互细节打磨**：补齐顶部加载浮条灵动岛定位、全平台 AI 助手选项摘要、概览 7 日趋势图例及 Radix 标签页 / 分段控件 FLIP 滑动指示器；修复多档视口与深浅色模式下的设置标签裁切、风控表格溢出、API 画布 HUD 碰撞与参考操作行拥挤、触控端滞留气泡及悬浮按钮叠放问题，并合并指挥概览页头与快捷栏重复的发布主按钮。
+
+### 视频号发布合集、多类型链接挂载与失败保护
+
+- **视频号合集与扩展链接挂载（`app/platforms/channels/options.py`、`app/platforms/channels/publish.py`、`app/api/platform_tools.py`）**：新增 `/api/accounts/{account_id}/channels/publish-meta` 轻量接口自动获取账号已有合集列表与链接挂载权限；发布面板与矩阵群发新增支持视频号合集选择、视频号剧集 / 小程序短剧 / 小程序 / 付费合集（剧集与课程）/ 公众号文章 / 红包封面链接挂载以及内容标注声明，内置挂载校验与失败保护机制避免漏挂误发；同步移除发布面板旧版实验性文案并补充视频号能力说明。
+
+### 通知渠道与 Webhook 事件中心重构（新增飞书机器人与推送记录）
+
+- **新增飞书机器人通知与全渠道推送记录（`app/notifier/__init__.py`、`app/notification_config.py`、`app/api/notifications.py`）**：正式支持飞书自定义机器人推送（支持交互卡片 `interactive` / 文本 / 富文本、加签密钥、关键词、按告警级别自动切换卡片颜色、@所有人及常见错误码中文诊断）；全通知渠道（飞书 / 钉钉 / Bark / Telegram）统一支持事件订阅筛选、未保存草稿直测、持久化推送历史记录与 24 小时统计、失败记录一键重发与列表分页。
+- **Webhook 事件中心升级（`app/event_center.py`、`frontend/app/11-share-notifications.js`）**：新增 Webhook 事件元数据与签名头文档接口、24 小时投递统计、脱敏自定义请求头与超时配置、草稿与单订阅连通测试、列表分页及历史事件按范围一键清理。
+
+### 全平台采集评论 UI 布局与统一分页、单条视频监控标题修复
+
+- **采集与本账号作品评论展示重构与统一分页（`app/api/collections.py`、`app/api/account_works.py`、`app/services/collections.py`、`frontend/app/12-collections.js`）**：全面优化关键词采集与本账号作品评论弹窗的视觉层次与信息布局，补齐统一后端分页、关键词搜索、主评/子回复筛选、最新/最早/高赞排序及来源作者与原链接展示。
+- **抖音单条视频评论监控标题/头像解析修复与社区二维码更新（`app/engine/comment_watches.py`、`app/browser/fetcher.py`、`app/api/comments.py`）**：修复抖音单条视频评论监控无法解析视频标题与作者头像的问题，补齐多平台占位标题自动识别与回写；同步更新 CreatorHub 交流群 8 二维码。
+
+### 客户端健康检查、内置公告与升级说明
+
+- 同步更新内置系统公告至 `v0.11.0`（`seq=3`）并重新构建前端与桌面端资源；补齐桌面增量更新健康检查对多厂商 AI 生图生视频与无限画布、持久化资产库、视频号发布合集/链接挂载、飞书机器人与 Webhook 事件中心、评论监控占位标题回写、SSE 连接池限流、Windows Proactor 断连守卫及统一评论分页的校验，并完善静态在线预览的相应接口与界面演示兼容；v0.2.0 及以上 Windows 客户端可在启动中心检查更新，请先完成正在运行的任务，安装后手动启动服务。
+
+## [0.10.0]
+
+### 比特浏览器外部指纹托管与小红书全链路防风控加固
+
+- **比特浏览器（BitBrowser）Local API 接入与全平台免扫码导入（`app/browser/bitbrowser.py`、`app/bitbrowser_settings.py`、`app/api/browser_runtimes.py`）**：支持在「账号管理 → 浏览器内核」中持久化配置比特浏览器 Local API 地址、可选 API Key 与空闲自动关闭开关，支持一键检测连通、拉取窗口列表、直接接管已登录对应平台的窗口免扫码导入为 CreatorHub 账号，并支持十一平台账号绑定托管；严格遵循「不注入指纹 / 不覆写 Emulation / 不回滚 Cookie」三不原则并保护用户手动打开的窗口，`/browser/open` 支持 180 秒超时与超时边缘补拉重试；重构可视化比特浏览器窗口选择器（支持搜索/筛选卡片列表、清理重复 UUID 与国内外出口提醒），完善账号列表与矩阵托管展示，并区分登录 `opening` / `waiting` 状态避免抢跑提示。
+- **小红书全链路防风控与浏览器底层能力增强**：Windows 后台浏览器窗口移除最小化运行改为置底不抢焦（`app/windowing.py` `send_window_to_back`），保留真实视口并规避 `visibilityState=hidden` 异常特征；扩展防 Cookie 回滚保护，新增小红书发布主号强制走浏览器读取/体检开关（`xhs_publish_role_force_browser`）与 4 小时独立降频保活间隔（`xhs_keepalive_interval_seconds`），补全风控码识别与全账号出口熔断，加固拟人化写入交互与直连协议签名细节；同时新增设备指纹 WebRTC 禁用档位（`disable`，Preferences + 页面脚本双重屏蔽）与全平台后台强制有头浏览器开关（`browser_force_headed`）。
+
+### 系统公告与使用注意事项中心
+
+- **内置 + 远程同步的系统公告与注意事项中心（`app/announcements.py`、`app/announcements.json`、`app/api/announcements.py`、`frontend/announcements.jsx`）**：移除旧版首次打开新手向导，替换为结构化的「必读注意事项」与「版本更新」双栏公告中心，内置采集小号隔离、大号先存草稿、代理环境隔离与风控验证等高频安全指引及页面快捷跳转入口；支持跨重启与端口切换的已读状态持久化、顶栏「公告」未读红点角标以及远程公告拉取与离线内置无缝兜底。
+
+### 任务队列卡死恢复、下载中断回收与一键清理
+
+- **卡死任务识别、强制停止与下载中断回收（`app/api/task_queue.py`、`app/engine/download_jobs.py`、`app/engine/collection_comments.py`）**：统一任务队列实时核对进程内在途协程，自动标记无后台任务或对应监控/采集已删除的「已卡死」记录，全面放开卡死与失败任务的停止和勾选删除；取消关键词采集、停止下载或删除监控目标/作品记录时主动中断在途下载协程并清理顶栏活动中心进度项，彻底解决卡死下载无法停止、无法删除与进度残留问题。
+- **任务队列「一键清理」中心（`/api/task-queue/clear-stats`、`/api/task-queue/clear`、`/api/task-queue/batch-delete`）**：新增任务队列按范围统计与一键清理弹窗，支持「仅清理卡死任务」「停止并清理下载中任务」「清理失败 / 已取消任务」「清理全部可清理任务」四档清理（下载类任务可选仅移出队列或同时删除记录）；清理时严格保护执行中写操作与结果待核对任务，已中断的发布/评论/账号动作自动转为待人工核对而非直接删除。
+
+### YouTube 监控补查升级与全平台实时入库、下载进度优化
+
+- **解除 YouTube 监控 20 条点赞/评论补查上限（`app/engine/target_scans_social.py`）**：将 YouTube 频道监控详情补查改为每 6 条一小批受控并发补查并立刻入库，彻底突破此前 20 条补查上限；同时自动顺带回补同目标此前因旧版上限落库为 0 赞 / 0 评的存量作品（每轮最多 60 条）。
+- **全平台监控实时入库与原生下载进度透传（`app/engine/target_scans.py`、`app/engine/target_scans_notes.py`、`app/engine/downloader.py`、`app/api/share_downloads.py`）**：抓取到创作者/频道资料后立即回填来源信息并分批实时写库通知前端刷新，不再等待整轮扫描结束才可见；全面打通各平台原生分享链接下载与监控下载的实时字节数、百分比、速率与剩余时间（ETA）回调透传。
+
+### 多平台自定义视频封面上传、慢代理容错与平台稳定性修复
+
+- **六平台自定义视频封面上传适配（`app/media_tools.py`）**：新增 `prepared_cover_file` / `cover_to_data_uri` 统一规范封面图片格式与体积，全面适配小红书、海外小红书、快手、视频号、B 站与抖音 2026 发布页自定义封面弹窗、引导遮罩与裁剪确认流程。
+- **快手重登秒失效与视频号本地代理套娃修复**：修正 `relogin_start` 默认分流与单一会话平台 `storage_state` 同步，新增 `fetch_ks_creator_profile` 与快手创作者态保活兜底；视频号本地代理增加同源 CreatorHub Local CA 自链检测（`_sanitize_previous_for_self_chain`）避免多实例套娃转发报错，并吞掉客户端主动断连导致的 `asyncio` 未捕获异常刷屏。
+- **慢代理交互登录、手动开窗与 YouTube 采集超时容错（`app/browser/login_common.py`、`app/browser/youtube_fetcher.py`、`app/services/login_flows.py`）**：重构高延迟代理下全平台登录页与手动开窗导航等待（`_goto_login_page`）以及 YouTube 页面采集导航容错（`_goto_youtube`），并修正比特浏览器窗口代理连接失败、407 鉴权与超时场景的中文报错提示，避免误导排查 CreatorHub 代理池。
+
+### 客户端健康检查与升级说明
+
+- 同步更新内置公告数据至 `v0.10.0`（`seq=2`）并重新构建前端资源；补齐桌面增量更新健康检查对比特浏览器外部运行时、系统公告中心、任务队列清理与下载中断回收、YouTube 监控分批补查、自定义封面规范、快手创作者态抓取、视频号代理自链检测及慢代理登录容错的校验，并完善静态在线预览的比特浏览器面板、任务队列一键清理与新引擎参数兼容；v0.2.0 及以上 Windows 客户端可在启动中心检查更新，请先完成正在运行的任务，安装后手动启动服务。
+
+## [0.9.1]
+
+### 全平台大视频上传等待与转码诊断重构
+
+- **共享进度感知双阈值上传等待底座（`app/platforms/_upload_wait.py`）**：结合「停滞超时（无进展自动中止防霸锁）」与「活跃上传总上限（进度或分片推进时自动续期）」双机制，实时监听媒体分片上传流量维持活性，全面升级 TikTok、YouTube、视频号、抖音、快手、B 站、小红书、海外小红书、X、Facebook 与 Instagram 十一平台发布器的媒体上传与转码等待逻辑。
+- **TikTok 大视频上传与发布按钮三态诊断修复**：解除原有硬编码短超时限制，实时读取上传百分比、传输体积与转码/版权检测状态并推送前端阶段进度；拆分发布按钮三态识别（可用 / 禁用 / 缺失）并补齐多语言与加载禁用态，精准区分上传停滞、达到总上限、转码/检测禁用与按钮缺失，彻底消除误报「转码后仍未出现可用发布按钮」；等待期间定期清理晚弹出引导窗并识别登录失效与安全验证。
+- **可热更新上传总上限配置**：新增运行设置项 `publish_upload_timeout_seconds`（默认 900 秒、稳妥兼容 1800 秒、范围 120–3600 秒），贯通配置模型、运行设置、调度透传与设置页专家参数。
+
+### 视频二创电影级视觉画质重构、无 `libass` 兜底与声音复刻修复
+
+- **极简无框画质与电影级配色动效体系重构（`app/remix/`）**：升级「极简无框高质感」「纯净全屏高光字幕」等默认配方与「原片白金」「朱砂燃点」「燕麦奶霜」「雾蓝深空」主题体系（默认去厚重方框与冗余底栏），新增 1080P 高清 / 720P 均衡画质档位、顶部标题「全程 / 仅前 3 秒」显示模式、多字体优选及渐变暗角/柔和阴影排版，同步优化工坊舞台画布、爆款复刻弹窗与参数面板排版。
+- **无 `libass` 环境自动 2x 透明字幕轨兜底**：新增 FFmpeg 滤镜能力预探测（`detect_ffmpeg_filters`）与 Pillow 2x 透明字幕图层渲染器（`render_subtitle_overlay_concat`），在精简版 FFmpeg 缺失 `libass` 或运行时触发 `fontconfig` 异常时自动无感切换透明字幕图层烧录，避免成片报错或丢失字幕。
+- **声音复刻上传、密钥复用与云端同步删除修复**：修复硅基流动音色复刻上传路径 404 问题（统一 `/v1` 根路径归一化并补齐清晰状态码报错）；修复选择复用「文案提取」密钥但尚未保存时上传复刻误报缺 API Key 的问题（支持随请求透传当前配置草稿校验并自动回写）；删除自定义复刻音色时同步调用云端删除接口并安全回退默认音色。
+
+### 文案提取高保真原稿、作品原图封面与汇总预览库删除
+
+- **纯原文直出模板、防浓缩约束与视觉模型校验**：新增「纯原文逐字稿（不改写）」（`raw_verbatim`）0 改写直出模板与关闭 AI 改写开关，收紧防浓缩/防脑补提示词；工作台新增提取路由与字数诊断「调试详情」面板及未开 ASR 降级提示；免语音模式下自动识别当前模型是否具备视觉识图能力（避免纯文本模型误报绿色就绪），并在提示区与极速配置弹窗提供一键切换语音 API 引导。
+- **原图封面优先与全局封面下载开关**：优先提取抖音 `origin_cover` / `cover_original_scale` 与 TikTok `originCover` 原图封面，新增系统设置全局「下载封面图」开关与工作台单条按需下载封面按钮，修复通用链接下载取消勾选封面仍强写 `.cover.jpg` 的问题。
+- **多视频整目录批量提取与汇总预览库统一删除**：修复抖音数字 ID 提取路径异常、多视频上传被合并或混入封面图误判为图集及路径通配符匹配问题，支持本地整目录多视频自动拆分队列（上传上限提升至 4 GB / 200 文件）并在汇总预览库显性展示提取失败状态；新增 `/api/matrix/media-hub/delete` 单条与批量删除接口（含本地媒体、封面与旁路文案清理及采集计数刷新），补齐画廊卡片、表格行、批量栏与工作台删除确认交互。
+
+### 抖音官方 CLI 收敛适配与多平台稳定性加固
+
+- **抖音官方 `douyin-open-cli` 适配 `v1.0.12` 收敛重构**：顺应官方 CLI 下线部分接口的调整，移除已下线的视频投稿/封面上传、评论发表/回复、评论抓取/监控、关键词 V3 搜索与账号资料体检适配代码，收敛为**本账号作品列表同步**与**视频文案直取**两大核心能力；修复能力摘要对 `required_scopes` / `missing_scopes` 的校验以消除权限假阳性；自动将历史配置中残留的 `cli` 发布/评论模式平滑迁回原生通道，并同步精简设置页 UI、连通探测（3 项）与传输矩阵。
+- **适配 Fingerprint Chromium `150.0.7871.186` 防崩保护**：新增 `fingerprint_runtime_compat` 兼容策略，识别 `150.0.7871.186` 时自动合并 `--disable-spoofing=canvas`，规避上游 Canvas/WebGL 像素读回导致的渲染进程崩溃与主线程卡死（其余硬件、WebGL 元数据、Audio、Font、ClientRects、时区与 WebRTC 隔离保持启用）；增强便携包目录名四段版本识别与覆盖升级后实时版本刷新，升级 `probe_fingerprint_runtime` 2D Canvas/WebGL 读回稳定性检测，并在内核管理、扫码前环境选择与设备指纹面板展示防崩保护提示。
+- **Windows 浏览器启动闪退兜底与长报错弹窗修复**：Windows 下沙箱模式启动触发 `TargetClosedError`（非 Profile 锁冲突）时自动无沙箱重试并缓存主机状态，系统 Chrome 仍失败时自动回退内置 Patchright Chromium；新增 `format_browser_launch_error` 剥离冗长启动参数并输出可读中文错误诊断；同步修复 Web 与桌面端长报错 Toast 弹窗溢出与扫码状态区截断，精简右侧模型渠道抽屉首屏高度。
+- **全平台账号保活失效误判、地区受限空转与退避重构**：补齐 `app/risk.py`「登录态失效」「`http_401`」及网络异常分类；TikTok 直连与浏览器探活统一补齐 `logged_out` 前缀并识别 `/about` 地区受限跳转直接截断，杜绝反复拉起后台有头浏览器；补齐 Instagram、X (Twitter)、海外小红书与抖音在登录页、缺失核心 Cookie、HTTP 401/403/429/5xx 及 `hybrid` 风控截断上的探活缺口；保活调度新增跨重启连续失败指数退避、失败原因备注落库与长冷却出队，修复掉线告警 `was_active` 被提前改写的问题。
+- **关键词采集验证入口与断点续跑 Cookie 同步**：补齐采集列表页与详情页的「打开验证页」与「解除风控继续 / 续跑」操作按钮（自动定位触发验证的平台搜索词页），点击续跑时自动保存并关闭对应验证浏览器窗口以同步最新 Cookie，并保留已完成关键词进度断点续跑。
+
+### 文档、客户端健康检查与升级说明
+
+- 在项目 `README.md`、桌面端文档与离线/在线使用指南中补充 **CreatorHub AI Doctor** 在线 AI 故障诊断入口，调整作者个人微信展示并补充添加好友备注与限制说明。
+- 补齐桌面增量更新健康检查对大视频上传等待底座、Fingerprint Chromium 150 防崩兼容策略、浏览器启动报错格式化、无 `libass` 字幕兜底、汇总预览库删除、账号保活退避及风险错误分类的校验，并同步完善静态在线预览的纯原文逐字稿、电影级二创配方、封面下载开关与汇总预览库删除演示兼容；v0.2.0 及以上 Windows 客户端可在启动中心检查更新，请先完成正在运行的任务，安装后手动启动服务。
+
 ## [0.9.0]
 
 ### 抖音官方开放 CLI（`douyin-open-cli`）全场景增强通道

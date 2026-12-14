@@ -1,6 +1,7 @@
-import React, { useState, useEffect, useCallback, useRef, useMemo } from "react";
+import React, { useState, useEffect, useLayoutEffect, useCallback, useRef, useMemo } from "react";
 import { createPortal } from "react-dom";
-import { Icon, SelectBox } from "../ui/primitives";
+import { Icon, SelectBox, RichPager } from "../ui/primitives";
+import { selectionMarker } from "../ui/motion";
 import {
   PLATFORMS,
   PF_MAP,
@@ -122,6 +123,10 @@ export function MediaHubGallery({ ctx }) {
   const [sort, setSort] = useState("latest");
   const [layout, setLayout] = useState("grid"); // grid | table
   const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(24);
+  const viewSegRef = useRef(null);
+  const studioTabsRef = useRef(null);
+  useLayoutEffect(() => selectionMarker(viewSegRef.current, "button.active"), []);
 
   const [data, setData] = useState({ items: [], total: 0, page: 1, pages: 1, source_counts: {} });
   const [loading, setLoading] = useState(true);
@@ -136,6 +141,10 @@ export function MediaHubGallery({ ctx }) {
   const [detailLoading, setDetailLoading] = useState(false);
   const [slideIdx, setSlideIdx] = useState(0);
   const [captionExpanded, setCaptionExpanded] = useState(false);
+  useLayoutEffect(() => {
+    if (!detail) return undefined;
+    return selectionMarker(studioTabsRef.current, "button.active", "line");
+  }, [Boolean(detail)]);
 
   // Transcript & AI Breakdown state
   const [presets, setPresets] = useState(FALLBACK_PRESETS);
@@ -204,11 +213,13 @@ export function MediaHubGallery({ ctx }) {
   }, []);
 
   useEffect(() => {
-    loadTranscriptMeta();
-    const onSettingsUpdated = () => loadTranscriptMeta();
+    if (ctx.tab === "media-hub") loadTranscriptMeta();
+    const onSettingsUpdated = () => {
+      if (ctx.tab === "media-hub") loadTranscriptMeta();
+    };
     window.addEventListener("creatorhub:transcript-settings:updated", onSettingsUpdated);
     return () => window.removeEventListener("creatorhub:transcript-settings:updated", onSettingsUpdated);
-  }, [loadTranscriptMeta]);
+  }, [ctx.tab, loadTranscriptMeta]);
 
   useEffect(() => {
     const nextScope = `${ctx.globalMode ? "all" : ctx.platform}`;
@@ -232,7 +243,7 @@ export function MediaHubGallery({ ctx }) {
         source_kind: sourceKind,
         sort,
         page: String(page),
-        page_size: "24",
+        page_size: String(pageSize),
       });
       if (mediaType) params.set("media_type", mediaType);
       if (localOnly) params.set("local_only", "true");
@@ -246,7 +257,7 @@ export function MediaHubGallery({ ctx }) {
     } finally {
       if (!silent) setLoading(false);
     }
-  }, [effectivePf, sourceKind, mediaType, localOnly, transcriptOnly, minLikes, query, sort, page]);
+  }, [effectivePf, sourceKind, mediaType, localOnly, transcriptOnly, minLikes, query, sort, page, pageSize]);
 
   useEffect(() => {
     if (ctx.tab === "media-hub") loadList();
@@ -713,6 +724,7 @@ export function MediaHubGallery({ ctx }) {
     const preset = {
       media_type: detail?.media_type === "images" ? "images" : "video",
       media_paths: detail?.local_file_paths || [],
+      media_urls: (detail?.local_medias || []).map(f => f.url),
       title: pubTitle,
       desc: pubDesc,
       topics: pubTopics,
@@ -1180,6 +1192,7 @@ export function MediaHubGallery({ ctx }) {
 
       {/* Filter & View Bar */}
       <div className="mx-acc-toolbar">
+        <button type="button" className="ghost sm" onClick={() => window.openMediaLibrary()}><Icon name="library" />历史素材库</button>
         <label className="mx-search-box">
           <Icon name="search" />
           <input
@@ -1266,7 +1279,7 @@ export function MediaHubGallery({ ctx }) {
           <Icon name="download" /><span>{exportingXlsx ? "导出中…" : "导出文案表"}</span>
         </button>
 
-        <div className="mx-view-seg" role="group" aria-label="布局切换">
+        <div className="mx-view-seg" ref={viewSegRef} role="group" aria-label="布局切换">
           <button type="button" className={layout === "grid" ? "active" : ""} onClick={() => setLayout("grid")}>
             <Icon name="grid" /><span>画廊</span>
           </button>
@@ -1494,17 +1507,20 @@ export function MediaHubGallery({ ctx }) {
         )}
 
         {/* Pagination */}
-        {data.pages > 1 && (
-          <div className="mx-pager">
-            <button type="button" className="ghost sm" disabled={page <= 1} onClick={() => setPage(p => Math.max(1, p - 1))}>
-              <Icon name="prev" />上一页
-            </button>
-            <span className="mut">第 {data.page} / {data.pages} 页 · 共 {fmtCount(data.total)} 条</span>
-            <button type="button" className="ghost sm" disabled={page >= data.pages} onClick={() => setPage(p => Math.min(data.pages, p + 1))}>
-              下一页<Icon name="next" />
-            </button>
-          </div>
-        )}
+        <RichPager
+          page={data.page || page}
+          pages={data.pages || 1}
+          total={data.total || 0}
+          pageSize={data.page_size || pageSize}
+          pageSizes={[12, 24, 48, 96]}
+          unitLabel="条素材"
+          ariaLabel="汇总预览库分页"
+          onPage={setPage}
+          onPageSize={nextSize => {
+            setPageSize(nextSize);
+            setPage(1);
+          }}
+        />
       </div>
 
       {/* Wide Two-Column Studio Workbench Modal */}
@@ -1839,7 +1855,7 @@ export function MediaHubGallery({ ctx }) {
                     })()}
 
                     {/* 4-Tab Primary Navigation */}
-                    <div className="mx-studio-tabs" role="tablist" aria-label="工作区视图切换">
+                    <div className="mx-studio-tabs" ref={studioTabsRef} role="tablist" aria-label="工作区视图切换">
                       <button
                         type="button"
                         role="tab"
@@ -2528,6 +2544,29 @@ export function MediaHubGallery({ ctx }) {
                     </button>
                   </div>
                 </div>
+
+                {qsScene === "no_asr" && (() => {
+                  const effModel = (qsModelOverride || recModel || "").trim();
+                  const hit = llmModels.find(m => m.id === effModel);
+                  const visionOk = hit
+                    ? Boolean(hit.vision_likely)
+                    : /(?:gpt-4o|gpt-4\.1|gpt-5|gpt-6|claude-3|claude-(?:sonnet|opus|haiku)-4|gemini|qwen.*vl|qvq|omni|vl\b|vision|pixtral|glm-4v|kimi|doubao.*(?:vision|pro|1\.5))/i.test(effModel);
+                  return (
+                    <div className="tr-scene-inline-box is-warn" style={{ marginTop: 0 }}>
+                      <div>
+                        ⚠️ 当前不识别音频，无法提取口播完整原文稿
+                        {qsLlmEnabled && effModel && !visionOk
+                          ? `；且所选模型「${effModel}」不支持画面识图，无软字幕视频将直接失败。`
+                          : "。"}
+                      </div>
+                      <div className="tr-scene-note-actions">
+                        <button type="button" className="sm" onClick={() => setQsScene("siliconflow")}>
+                          🎙️ 切到硅基流动填语音 Key →
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })()}
 
                 {qsScene === "siliconflow" && (
                   <div className="form-field" style={{ margin: 0 }}>

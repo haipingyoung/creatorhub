@@ -72,9 +72,17 @@ async def sync_dm(account_id: int):
         acc = s.get(DouyinAccount, account_id)
         if not acc:
             raise HTTPException(404, "账号不存在")
+        if acc.status != "active":
+            raise HTTPException(400, "账号登录态已失效，请重新登录后再同步私信")
         platform = acc.platform
-        dm_transport = (resolve_transport(app_runtime.cfg, platform, "dm_sync", acc)
-                        if platform in {"douyin", "instagram", "twitter", "facebook", "youtube"} else None)
+        dm_transport = (
+            resolve_transport(app_runtime.cfg, platform, "dm_sync", acc)
+            if platform in {
+                "douyin", "rednote", "kuaishou", "shipinhao", "tiktok",
+                "instagram", "twitter", "facebook", "youtube",
+            }
+            else None
+        )
         if dm_transport and dm_transport["effective_mode"] == "unavailable":
             raise HTTPException(409, dm_transport["reason"] or "当前私信同步通道不可用")
         effective_mode = (dm_transport["effective_mode"]
@@ -117,8 +125,9 @@ async def sync_dm(account_id: int):
 
     async def _fetch_conversations():
         nonlocal source
+        mode = effective_mode
         api_error = ""
-        if platform == "douyin" and effective_mode in {"api", "hybrid"}:
+        if platform == "douyin" and mode in {"api", "hybrid"}:
             cookie = douyin_cookie_from_state(state)
             if not cookie:
                 api_error = "api_missing_cookie"
@@ -132,10 +141,10 @@ async def sync_dm(account_id: int):
                 if direct or not api_error:
                     source = "api"
                     return direct, ""
-            if effective_mode == "api":
+            if mode == "api":
                 source = "api"
                 return [], api_error or "empty_response"
-        elif platform == "instagram" and effective_mode in {"api", "hybrid"}:
+        elif platform == "instagram" and mode in {"api", "hybrid"}:
             if not state:
                 api_error = "logged_out:缺少 Instagram 登录态"
             else:
@@ -152,14 +161,14 @@ async def sync_dm(account_id: int):
                 if direct_ig or not api_error:
                     source = "api"
                     return direct_ig, ""
-            if effective_mode == "api" or api_error.startswith(("logged_out:", "verification_required:")):
+            if mode == "api" or api_error.startswith(("logged_out:", "verification_required:")):
                 source = "api"
                 return [], api_error or "empty_response"
-        elif platform == "twitter" and effective_mode in {"api", "hybrid"}:
+        elif platform == "twitter" and mode in {"api", "hybrid"}:
             tw_force_browser = (
                 identity is not None
                 and (
-                    str(getattr(identity, "browser_backend", "") or "").strip().lower() == "bitbrowser"
+                    str(getattr(identity, "browser_backend", "") or "").strip().lower() == "adspower"
                     or (
                         bool(getattr(app_runtime.cfg.engine, "twitter_publish_role_force_browser", True))
                         and str(getattr(identity, "account_role", "") or "").strip().lower() == "publish"
@@ -167,7 +176,7 @@ async def sync_dm(account_id: int):
                 )
             )
             if tw_force_browser:
-                effective_mode = "browser"
+                mode = "browser"
             elif not state:
                 api_error = "logged_out:缺少 Twitter 登录态"
             else:
@@ -183,12 +192,12 @@ async def sync_dm(account_id: int):
                 if direct_tw or not api_error:
                     source = "api"
                     return direct_tw, ""
-            if effective_mode == "api" or api_error.startswith(("logged_out:", "verification_required:")):
+            if mode == "api" or api_error.startswith(("logged_out:", "verification_required:")):
                 source = "api"
                 return [], api_error or "empty_response"
         if app_runtime.browser is None or identity is None:
             return [], api_error or "browser_unavailable"
-        source = "browser_fallback" if effective_mode == "hybrid" else "browser"
+        source = "browser_fallback" if mode == "hybrid" else "browser"
         conversations, browser_error = await fetch_dm_conversations(
             app_runtime.browser, identity, platform)
         return conversations, browser_error or api_error
@@ -257,26 +266,92 @@ async def sync_dm(account_id: int):
                                 if dm_transport else "browser")}
 
 
+_MAX_DM_STREAMS_PER_CLIENT = 2
+_ACTIVE_DM_STREAMS: dict[str, list[tuple[int, asyncio.Event]]] = {}
+
+
+def _dm_client_key(request: Request) -> str:
+    host = request.client.host if request.client else "local"
+    ua = (request.headers.get("user-agent") or "")[:160]
+    return f"{host}|{ua}"
+
+
+def _register_dm_stream(client_key: str, account_id: int) -> asyncio.Event:
+    stop_event = asyncio.Event()
+    bucket = _ACTIVE_DM_STREAMS.setdefault(client_key, [])
+    kept: list[tuple[int, asyncio.Event]] = []
+    for aid, ev in bucket:
+        if aid == account_id:
+            ev.set()
+        else:
+            kept.append((aid, ev))
+    kept.append((account_id, stop_event))
+    while len(kept) > _MAX_DM_STREAMS_PER_CLIENT:
+        _, oldest = kept.pop(0)
+        oldest.set()
+    _ACTIVE_DM_STREAMS[client_key] = kept
+    return stop_event
+
+
+def _unregister_dm_stream(client_key: str, stop_event: asyncio.Event) -> None:
+    bucket = _ACTIVE_DM_STREAMS.get(client_key)
+    if not bucket:
+        return
+    kept = [(aid, ev) for aid, ev in bucket if ev is not stop_event]
+    if kept:
+        _ACTIVE_DM_STREAMS[client_key] = kept
+    else:
+        _ACTIVE_DM_STREAMS.pop(client_key, None)
+
+
 @router.get("/api/dm/stream")
-async def dm_stream(account_id: int):
+async def dm_stream(request: Request, account_id: int):
     """私信实时事件流(SSE)。前端打开 DM 面板时订阅;订阅即为该账号拉起 frontier-im
     WS 长连接,新消息实时推来(也已入库)。最后一个订阅断开时自动停连。"""
     if app_runtime.im_receiver is None:
         raise HTTPException(503, "实时接收未就绪")
+    client_key = _dm_client_key(request)
+    stop_event = _register_dm_stream(client_key, account_id)
     q = await app_runtime.im_receiver.subscribe(account_id)
 
     async def gen():
         try:
             yield "retry: 3000\nevent: ready\ndata: {}\n\n"
             while True:
+                if stop_event.is_set():
+                    yield 'event: superseded\ndata: {"reason":"max_streams"}\n\n'
+                    break
+                if await request.is_disconnected():
+                    break
+                get_task = asyncio.create_task(q.get())
+                stop_task = asyncio.create_task(stop_event.wait())
                 try:
-                    evt = await asyncio.wait_for(q.get(), timeout=25)
-                    yield f"data: {json.dumps(evt, ensure_ascii=False)}\n\n"
-                except asyncio.TimeoutError:
-                    yield ": keepalive\n\n"     # 心跳,防代理断流
+                    done, pending = await asyncio.wait(
+                        {get_task, stop_task},
+                        timeout=25.0,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    for task in pending:
+                        task.cancel()
+                    if pending:
+                        await asyncio.gather(*pending, return_exceptions=True)
+                    if stop_task in done or stop_event.is_set():
+                        yield 'event: superseded\ndata: {"reason":"max_streams"}\n\n'
+                        break
+                    if get_task in done:
+                        evt = get_task.result()
+                        yield f"data: {json.dumps(evt, ensure_ascii=False)}\n\n"
+                    else:
+                        yield ": keepalive\n\n"     # 心跳,防代理断流
+                except asyncio.CancelledError:
+                    for task in (get_task, stop_task):
+                        if not task.done():
+                            task.cancel()
+                    raise
         except asyncio.CancelledError:
             pass
         finally:
+            _unregister_dm_stream(client_key, stop_event)
             app_runtime.im_receiver.unsubscribe(account_id, q)
 
     return StreamingResponse(gen(), media_type="text/event-stream",
@@ -305,7 +380,13 @@ async def fetch_dm_conversation_history(account_id: int, conv_id: str,
         acc = s.get(DouyinAccount, account_id)
         if not acc:
             raise HTTPException(404, "账号不存在")
+        if acc.status != "active":
+            raise HTTPException(400, "账号登录态已失效，请重新登录后再拉取私信记录")
         platform = acc.platform
+        if platform in {"rednote", "kuaishou", "shipinhao", "tiktok", "youtube"}:
+            dm_transport = resolve_transport(app_runtime.cfg, platform, "dm_sync", acc)
+            if dm_transport["effective_mode"] == "unavailable":
+                raise HTTPException(409, dm_transport["reason"] or "当前私信历史同步通道不可用")
         ig_mode = str(getattr(app_runtime.cfg.engine, "instagram_read_mode", "hybrid") or "hybrid").lower()
         tw_mode = str(getattr(app_runtime.cfg.engine, "twitter_read_mode", "hybrid") or "hybrid").lower()
         if app_runtime.browser is None and not (
@@ -353,7 +434,7 @@ async def fetch_dm_conversation_history(account_id: int, conv_id: str,
             platform == "twitter"
             and identity is not None
             and (
-                str(getattr(identity, "browser_backend", "") or "").strip().lower() == "bitbrowser"
+                str(getattr(identity, "browser_backend", "") or "").strip().lower() == "adspower"
                 or (
                     bool(getattr(app_runtime.cfg.engine, "twitter_publish_role_force_browser", True))
                     and str(getattr(identity, "account_role", "") or "").strip().lower() == "publish"
@@ -567,6 +648,12 @@ async def delete_dm_auto_reply_rule(rule_id: int):
 async def poll_xhs_dm_automation_now(account_id: int):
     if app_runtime.engine is None:
         raise HTTPException(503, "引擎未就绪")
+    with get_session() as session:
+        acc = session.get(DouyinAccount, account_id)
+        if not acc or acc.platform != "xhs":
+            raise HTTPException(404, "小红书账号不存在")
+        if acc.status != "active":
+            raise HTTPException(400, "账号登录态已失效，请重新登录后再检查私信")
     result = await app_runtime.engine.poll_xhs_dm_now(account_id)
     if not result.get("ok"):
         raise HTTPException(400, result.get("error") or "私信检查失败")

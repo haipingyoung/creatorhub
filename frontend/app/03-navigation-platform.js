@@ -183,10 +183,14 @@ async function exportModuleReport(module, full = false, explicitBtn = null) {
 let PLATFORM = "douyin";
 let GLOBAL_MODE = true;
 const PF_NAME = { douyin: "抖音", xhs: "小红书", rednote: "海外小红书", kuaishou: "快手", shipinhao: "视频号", tiktok: "TikTok", bilibili: "哔哩哔哩", instagram: "Instagram", twitter: "Twitter", facebook: "Facebook", youtube: "YouTube" };
+const PF_BRAND_COLOR = { douyin: "#fe2c55", xhs: "#ff2442", rednote: "#e11d48", kuaishou: "#ff7902", shipinhao: "#07c160", tiktok: "#00b8b2", bilibili: "#00aeec", instagram: "#e1306c", twitter: "#1d9bf0", facebook: "#1877f2", youtube: "#ef4444" };
 let CURRENT_TAB = "overview";
 const PAGE_META = {
   overview: {
     title: "指挥概览", desc: "跨平台查看账号健康态势、高赞内容快览与今日发布排期。"
+  },
+  agent: {
+    title: "AI 助手", desc: "多模态看图/看视频创作、11 平台发布与矩阵群发确认卡片、采集监控规划及故障诊断工作台。"
   },
   "media-hub": {
     title: "汇总预览库", desc: "跨平台统一画廊预览主页作品监控、关键词采集、自有作品与本地下载素材，支持右侧分栏快览。"
@@ -206,6 +210,9 @@ const PAGE_META = {
   collections: {
     title: "关键词采集", desc: "按关键词批量搜索作品、抓取评论并按需下载媒体。"
   },
+  "feed-collections": {
+    title: "首页推荐流", desc: "采集 11 平台指定登录账号真实的个性化首页推荐内容（视频号走本机微信通道），全局去重保留分账号发现记录，采下分离按需批量下载。"
+  },
   comments: {
     title: "评论监控", desc: "订阅作品或账号评论，按来源、分组和标签筛选。"
   },
@@ -214,6 +221,9 @@ const PAGE_META = {
   },
   hub: {
     title: "矩阵数据与私信", desc: "横向对比全部账号涨粉、播放、0播异常与全平台聚合私信，或下钻单账号明细。"
+  },
+  "growth-monitor": {
+    title: "作品增长监控", desc: "持续记录作品播放量、点赞量历史变化，计算真实增量与每小时增速，并在达标或起量时自动预警。"
   },
   "tiktok-tools": {
     title: "用户互动", desc: "搜索其他 TikTok 用户并创建关注、取关、私信、评论或回复任务。"
@@ -234,7 +244,7 @@ const PAGE_META = {
     title: "链接下载", desc: "从分享文案识别链接，检查媒体信息并下载到本地。"
   },
   notifications: {
-    title: "通知渠道", desc: "配置 Bark、钉钉或 Telegram，及时接收任务提醒。"
+    title: "通知渠道", desc: "配置飞书、钉钉、Bark、Telegram 与 Webhook，支持按事件订阅、发送前测试与推送记录追踪。"
   },
   settings: {
     title: "设置", desc: "管理外观、下载、AI 文案与采集运行配置。"
@@ -255,6 +265,8 @@ function updatePageContext(name = CURRENT_TAB) {
   } else {
     if (name === "overview") {
       effectiveDesc = `查看 ${pfName} 账号健康态势、高赞内容快览与今日发布排期。`;
+    } else if (name === "agent") {
+      effectiveDesc = `聚焦 ${pfName} 或自由切换范围：拖图/贴路径写文案发布、规划采集监控与诊断任务。`;
     } else if (name === "media-hub") {
       effectiveDesc = `统一画廊预览 ${pfName} 主页作品监控、关键词采集、自有作品与本地下载素材，支持右侧分栏快览。`;
     } else if (name === "remix-studio") {
@@ -264,6 +276,12 @@ function updatePageContext(name = CURRENT_TAB) {
     } else if (name === "hub") {
       effectiveTitle = "数据与私信";
       effectiveDesc = `对比 ${pfName} 各账号涨粉、播放、0播异常与聚合私信，或下钻单账号明细。`;
+    } else if (name === "growth-monitor") {
+      effectiveDesc = `追踪 ${pfName} 自有账号、创作者主页或指定作品的播放与点赞增长曲线，触发阈值自动推送预警。`;
+    } else if (name === "feed-collections") {
+      effectiveDesc = pfIsChannels(PLATFORM)
+        ? "通过本机桌面微信代理通道零风控被动捕获或主动探测视频号首页推荐流，自动去重并按需解密下载。"
+        : `采集 ${pfName} 指定登录账号真实的个性化首页推荐流，多账号独立记录、全局去重并支持勾选批量下载。`;
     } else if (name === "publish") {
       effectiveDesc = `支持 ${pfName} 单账号精细发布或同平台多账号错峰群发。`;
     }
@@ -297,6 +315,7 @@ function switchPlatform(pf) {
     WATCH_RECORD_STATE[kind].cache.clear();
     [kind + "-captured-from", kind + "-captured-to"].forEach(id => { if ($(id)) $(id).value = ""; });
   }
+  if (typeof dtSyncAll === "function") dtSyncAll();
   COMMENT_SRC = COMMENT_GROUP = COMMENT_TAG = "";
   DANMAKU_SRC = "";
   DANMAKU_PAGE = 1;
@@ -320,8 +339,10 @@ function switchPlatform(pf) {
   if (typeof selShareHistory !== "undefined") selShareHistory.clear();
   applyPlatformUI();
   ["t-interval", "w-interval", "d-w-interval"].forEach(id => $(id)?._monitorIntervalSync?.());
-  // 切换后立刻刷新对应数据
-  refreshAccounts(); refreshMonitors(); refreshContents(); refreshWatches(); refreshComments(); refreshDanmakuWatches(); refreshDanmaku(); refreshCollections();
+  // 切换后立刻刷新对应数据与全部侧边栏角标
+  refreshAccounts();
+  if (typeof refreshNavBadges === "function") refreshNavBadges({ quiet: true });
+  refreshMonitors(); refreshContents(); refreshWatches(); refreshComments(); refreshDanmakuWatches(); refreshDanmaku(); refreshCollections();
   updateTaskQueuePlatformLabel();
   if (CURRENT_TAB === "queue") refreshTaskQueue(true); else refreshTaskQueueBadge();
   if (CURRENT_TAB === "share-download" && typeof renderShareHistoryRows === "function") renderShareHistoryRows(true);
@@ -419,17 +440,17 @@ function applyPlatformUI() {
     if (pubType.value !== before) onPubType();
   }
   const pubSub = $("pub-head-sub");
-  if (pubSub) pubSub.textContent = dy ? "上传图集 / 视频到抖音创作平台(实验性)"
-    : ks ? "上传图集 / 视频到快手创作平台(实验性)"
-    : sph ? "上传图集 / 视频到视频号助手(实验性)"
-    : tk ? "上传视频到 TikTok Studio(实验性)"
+  if (pubSub) pubSub.textContent = dy ? "上传图集 / 视频到抖音创作平台"
+    : ks ? "上传图集 / 视频到快手创作平台"
+    : sph ? "上传图集 / 视频到视频号助手（支持合集、剧集/小程序/公众号链接挂载与草稿箱）"
+    : tk ? "上传视频到 TikTok Studio"
     : bili ? "上传图文动态 / 视频稿件到哔哩哔哩创作中心"
     : ig ? "上传单图 / 轮播 / Reels / Story 到 Instagram"
     : tw ? "发布纯文本 / 图集（最多 4 图） / 视频推文到 X (Twitter)"
     : fb ? "发布纯文本 / 图集（最多 20 图） / 视频到 Facebook 个人主页、公共主页、群组或 Story"
     : yt ? "通过 YouTube Studio 上传常规视频或 Shorts（支持品牌频道切换、标签/播单/缩略图与首评）"
     : rn ? "上传图集 / 视频到海外小红书 creator.rednote.com"
-    : "上传图集 / 视频到小红书(实验性)";
+    : "上传图集 / 视频到小红书创作平台";
   if ($("pub-head-lead")) $("pub-head-lead").textContent = tw ? "发布推文" : fb ? "发布帖子" : yt ? "上传视频" : (ks || dy || sph || tk || bili || ig) ? "发布作品" : "发布笔记";
   const titleCap = fb ? 5000 : tw ? ($("pub-tw-long")?.value === "1" ? 4000 : 280) : ig ? 2200 : yt ? 100 : bili ? 80 : rn ? 40 : dy ? 30 : sph ? 16 : 20;
   if ($("pub-title-label-text")) $("pub-title-label-text").textContent = fb ? `首行标题（可选，正文与话题合并 ≤${titleCap} 字）` : tw ? `推文首行标题（可选，合并总重 ≤${titleCap}）` : yt ? `视频标题（必填，≤${titleCap} 字符）` : rn ? "标题(≤20 汉字 / 40 英文字符)" : `标题(≤${titleCap} 字)`;
@@ -438,6 +459,15 @@ function applyPlatformUI() {
     $("pub-title").placeholder = fb ? "帖子首行标题（可选，正文与话题会自动合并，可纯文本发布）" : tw ? "推文首行（可选，直接填正文也可；URL 固定计 23 权重）" : yt ? "填写 YouTube 视频标题（最多 100 字符，Shorts 形态会自动追加 #Shorts）" : ig ? "Caption 首行标题（可选，正文与话题自动合并）" : bili ? "填写视频稿件标题（图文动态可选）" : tk ? "视频说明的首行标题" : (ks || dy || sph) ? "给作品起个标题" : "给笔记起个标题";
   }
   if ($("pub-dy-opts")) $("pub-dy-opts").classList.toggle("hidden", !["douyin", "xhs", "rednote", "kuaishou"].includes(PLATFORM));
+  const friendsOption = $("pub-visibility")?.querySelector('option[value="friends"]');
+  if (friendsOption) {
+    friendsOption.disabled = rn || PLATFORM === "xhs";
+    if (friendsOption.disabled && friendsOption.selected) {
+      // Switching to a platform without this audience must never widen it to public.
+      $("pub-visibility").value = "private";
+      $("pub-visibility")._csSync?.();
+    }
+  }
   if (bili) { onBiliCopyrightChange(); if ($("pub-acc")?.value) loadBiliPartitions($("pub-acc").value); }
   const pubHintText = dy
     ? "发布通过自动化抖音创作平台完成。首次登录或触发验证时，请在弹出窗口中完成短信验证或扫码；视频上传后还需等待转码。注意：定时发布可能因本人验证而暂停，建议发布时在场。"
@@ -558,6 +588,7 @@ function applyPlatformUI() {
     if (pub && pub.style.display !== "none") switchTab("overview");
   }
   csSyncAll();   // 平台切换可能改了下拉选项/值,同步自定义下拉显示
+  if (typeof syncDmPlatformUI === "function") syncDmPlatformUI();
   if (typeof syncShareHistoryPlatformControl === "function") syncShareHistoryPlatformControl();
   if (typeof updateTaskQueuePlatformLabel === "function") updateTaskQueuePlatformLabel();
   requestAnimationFrame(() => window.dispatchEvent(new Event("creatorhub:layout")));
@@ -826,7 +857,7 @@ function resetMonitorTargetState() {
     ? "支持 TikTok 创作者主页链接、@username，或单条视频分享链接（自动提取作者）"
     : PLATFORM === "bilibili"
     ? "请粘贴 UP 主空间主页链接（space.bilibili.com/<mid>）、b23.tv 空间短链或纯数字 UID"
-    : "请粘贴创作者主页完整分享文案、主页长链、平台短链或用户 ID（单条作品请前往「链接下载」）");
+    : "只下载单条作品？请使用「链接下载」。");
 }
 
 async function normalizeMonitorTarget(button = null, { quiet = false, toastErrors = false } = {}) {
@@ -908,6 +939,7 @@ function handleDanmakuTargetKeydown(event) {
 let _LAST_MONITOR_PLATFORM = "";
 
 function applyMonitorDownloadLinkage() {
+  updateTaskSummary();
   const dlMode = $("t-download")?.value || "all";
   const recMedia = $("t-record-media")?.value || "all";
   const isNone = dlMode === "none";
@@ -974,13 +1006,9 @@ function applyMonitorForm(resetFeedback = true) {
     ? "YouTube 频道链接 / @handle / UC... 频道 ID"
     : isSph
     ? "创作者主页 / v2_...@finder / 单条视频分享链接"
-    : isKs
-    ? "创作者主页 / 完整分享文案 / user_id"
     : isBili
     ? "UP 主空间主页 / mid"
-    : (isXhs || isRn)
-    ? "创作者主页 / 完整分享文案 / user_id"
-    : "创作者主页 / 完整分享文案 / sec_uid";
+    : "创作者主页链接或用户 ID";
   $("t-url").placeholder = isTikTok
     ? "粘贴 TikTok 主页或作品分享文案，将自动提取 @username"
     : isIg
@@ -1009,10 +1037,6 @@ function applyMonitorForm(resetFeedback = true) {
 
 // ─── 标签页切换 ───
 function switchTab(name, pushHistory = false) {
-  if (name === "agent") {
-    window.dispatchEvent(new Event("creatorhub:assistant:open"));
-    return;
-  }
   if (!PAGE_META[name]) name = "overview";
   // 若从全平台入口主动跳转到某个单平台功能（如去添加作品监控），自动退出全平台模式聚焦当前底层平台
   if (GLOBAL_MODE && SINGLE_PF_ONLY_TABS.includes(name)) {
@@ -1024,6 +1048,7 @@ function switchTab(name, pushHistory = false) {
   globalThis.CreatorHubWorkbench?.beforeNavigate?.();
   const changed = CURRENT_TAB !== name;
   CURRENT_TAB = name;
+  document.body.dataset.tab = name;
   if (_openSelectClose) _openSelectClose();
   if (_openDateClose) _openDateClose();
   if (OPEN_META_COMBO) OPEN_META_COMBO.close();
@@ -1050,13 +1075,25 @@ function switchTab(name, pushHistory = false) {
     else if (location.hash !== "#" + name) history.replaceState(null, "", "#" + name);
   } catch (e) {}
   updatePageContext(name);
+  requestAnimationFrame(() => window.dispatchEvent(new Event("creatorhub:layout")));
   window.scrollTo({ top: 0, behavior: "auto" });
   if (changed) requestAnimationFrame(() => {
     const title = $("page-title");
     if (title && (!activePanel || !activePanel.contains(document.activeElement))) title.focus({ preventScroll: true });
   });
-  if (name === "hub") { refreshHubSummary(); refreshHubPanel(); }
+  if (name === "hub") {
+    if (typeof TRANSPORT_MATRIX !== "undefined" && !TRANSPORT_MATRIX && typeof refreshTransportMatrix === "function") refreshTransportMatrix();
+    refreshHubSummary();
+    refreshHubPanel();
+  }
   else stopDmStream();   // 离开本账号管理即断开私信实时流
+  if (name === "accounts") {
+    if (typeof refreshBrowserRuntimes === "function") refreshBrowserRuntimes();
+    if (typeof refreshProxies === "function") refreshProxies();
+  }
+  if (name === "settings" && typeof loadSettings === "function") {
+    loadSettings({ full: true });
+  }
   if (name === "share-download") {
     loadShareAccounts();
     refreshShareHistory();
@@ -1066,7 +1103,8 @@ function switchTab(name, pushHistory = false) {
   if (name === "youtube-tools") populateYouTubeToolsAccounts();
   if (name === "queue") refreshTaskQueue();
   if (name === "risk-control") refreshRiskCenter();
-  if (changed && !["hub", "share-download", "collections", "queue", "risk-control"].includes(name)) loop();
+  if (name === "notifications") { refreshChannels(); refreshNotificationHistory(true); refreshWebhooks(); }
+  if (changed && !["agent", "hub", "share-download", "collections", "queue", "risk-control", "notifications", "settings"].includes(name)) loop();
 }
 
 

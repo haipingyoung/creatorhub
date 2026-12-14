@@ -28,34 +28,13 @@ from app.scheduling import utc_iso
 from app.services import collections as collections_service
 from app.services import contents as contents_service
 from app.services import metadata as metadata_service
+from app.services.task_rules import (
+    TargetIn, monitor_account, validate_monitor_input,
+    validate_monitor_strategy as _validate_monitor_strategy,
+)
 from app.submissions import replay_if_exists, submit_once
 
 router = APIRouter()
-
-
-class TargetIn(BaseModel):
-    url_or_secuid: str                       # 创作者主页链接 / 分享文案 / ID
-    platform: str = "douyin"                # 平台标识
-    target_kind: str = "creator"            # 仅支持 creator（创作者主页）
-    account_id: int | None = None
-    interval_seconds: int = 300
-    initial_backfill_count: int | None = None
-    download_dir: str = ""
-    video_quality: str = ""
-    download_enabled: bool = True
-    media_filter: str = "all"
-    download_keywords: list[str] | str = PydanticField(default_factory=list)
-    max_scrolls: int = 0
-    max_items_per_scan: int = 0
-    record_media_filter: str = "all"
-    min_like_count: int = 0
-    min_comment_count: int = 0
-    recent_days: int = 0
-    include_keywords: list[str] = PydanticField(default_factory=list)
-    exclude_keywords: list[str] = PydanticField(default_factory=list)
-    alias: str = ""
-    group_name: str = ""
-    tags: list[str] = PydanticField(default_factory=list)
 
 
 class TargetUpdate(BaseModel):
@@ -78,27 +57,6 @@ class TargetUpdate(BaseModel):
     alias: str | None = None
     group_name: str | None = None
     tags: list[str] | None = None
-
-
-def _validate_monitor_strategy(*, max_scrolls: int | None,
-                               max_items_per_scan: int | None,
-                               record_media_filter: str | None,
-                               min_like_count: int | None,
-                               min_comment_count: int | None,
-                               recent_days: int | None) -> None:
-    if max_scrolls is not None and not 0 <= max_scrolls <= 100:
-        raise HTTPException(400, "抓取深度须为 0~100；0 表示使用平台默认值")
-    if max_items_per_scan is not None and not 0 <= max_items_per_scan <= 1000:
-        raise HTTPException(400, "每轮作品上限须为 0~1000；0 表示使用平台默认值")
-    if record_media_filter is not None and record_media_filter not in (
-            "all", "video", "images"):
-        raise HTTPException(400, "作品类型筛选须为 all、video 或 images")
-    if min_like_count is not None and not 0 <= min_like_count <= 1_000_000_000:
-        raise HTTPException(400, "最低点赞数须为 0~1000000000")
-    if min_comment_count is not None and not 0 <= min_comment_count <= 1_000_000_000:
-        raise HTTPException(400, "最低评论数须为 0~1000000000")
-    if recent_days is not None and not 0 <= recent_days <= 3650:
-        raise HTTPException(400, "发布时间范围须为 0~3650 天；0 表示不限")
 
 
 def _ensure_creator_monitor_available(session, *, platform: str, sec_uid: str,
@@ -126,9 +84,14 @@ async def add_monitor(body: TargetIn, request: Request = None):
         replay = replay_if_exists(session, request=request, scope="monitor", body=body)
         if replay is not None:
             return replay
-    platform = body.platform if body.platform in ("douyin", "xhs", "rednote", "kuaishou", "shipinhao", "tiktok", "bilibili", "instagram", "twitter", "facebook", "youtube") else "douyin"
-    if str(body.target_kind or "creator").strip().lower() != "creator":
-        raise HTTPException(400, "主页作品监控仅支持监控创作者主页；按关键词搜索请使用「关键词采集」")
+        validate_monitor_input(body)
+        monitor_account(session, body.platform, body.account_id, allow_own=True)
+    platform = body.platform
+    backfill_count = (app_runtime.cfg.engine.monitor_initial_backfill_count
+                      if body.initial_backfill_count is None
+                      else body.initial_backfill_count)
+    if not -1 <= backfill_count <= 1000:
+        raise HTTPException(400, "首次回填数须为 -1(尽可能全量)或 0~1000")
     sec_uid = xsec_token = ""
     nickname = avatar = ""
     target_input = metadata_service._clean_platform_target_input(body.url_or_secuid, platform)
@@ -224,76 +187,17 @@ async def add_monitor(body: TargetIn, request: Request = None):
             raise HTTPException(400, "无法解析 sec_uid,请粘贴完整分享文案、主页链接 / v.douyin.com 短链 / sec_uid")
 
     dl = body.download_dir.strip()
-    if not 1 <= body.interval_seconds <= 86400:
-        raise HTTPException(400, "监控间隔须为 1~86400 秒")
-    if body.media_filter not in ("all", "video", "images"):
-        raise HTTPException(400, "媒体筛选须为 all、video 或 images")
-    _validate_monitor_strategy(
-        max_scrolls=body.max_scrolls,
-        max_items_per_scan=body.max_items_per_scan,
-        record_media_filter=body.record_media_filter,
-        min_like_count=body.min_like_count,
-        min_comment_count=body.min_comment_count,
-        recent_days=body.recent_days)
-    if dl:
-        try:
-            Path(dl).expanduser().mkdir(parents=True, exist_ok=True)
-        except Exception as e:
-            raise HTTPException(400, f"下载目录不可用: {e}")
     with get_session() as s:
         def create():
-            if platform in {"douyin", "xhs", "rednote", "tiktok", "instagram", "twitter", "facebook", "youtube"}:
-                platform_name = {
-                    "douyin": "抖音",
-                    "xhs": "小红书",
-                    "rednote": "海外小红书",
-                    "tiktok": "TikTok",
-                    "instagram": "Instagram",
-                    "twitter": "Twitter",
-                    "facebook": "Facebook",
-                    "youtube": "YouTube",
-                }.get(platform, platform)
-                if not body.account_id:
-                    raise HTTPException(
-                        400, f"{platform_name}主页作品监控必须选择已登录账号")
-                monitor_acc = s.get(DouyinAccount, body.account_id)
-                if (not monitor_acc or monitor_acc.platform != platform
-                        or monitor_acc.status != "active"):
-                    raise HTTPException(400, f"所选{platform_name}账号不存在或登录态已失效")
-                if (platform in {"xhs", "rednote", "tiktok", "instagram", "twitter", "facebook", "youtube"}
-                        and not (monitor_acc.storage_state
-                                 or monitor_acc.creator_storage_state
-                                 or monitor_acc.cookie)):
-                    raise HTTPException(400, f"所选 {platform_name} 账号缺少登录会话，请重新登录")
-            elif body.account_id:
-                monitor_acc = s.get(DouyinAccount, body.account_id)
-                if not monitor_acc or monitor_acc.platform != platform:
-                    raise HTTPException(400, "所选账号不存在或与监控平台不匹配")
-            else:
-                monitor_acc = None
-            if (
-                monitor_acc is not None
-                and str(monitor_acc.account_role or "hybrid").strip().lower() == "publish"
-                and not (
-                    (monitor_acc.sec_uid and monitor_acc.sec_uid == sec_uid)
-                    or (monitor_acc.uid and monitor_acc.uid == sec_uid)
-                    or (monitor_acc.douyin_id and monitor_acc.douyin_id == sec_uid)
-                )
-            ):
-                raise HTTPException(
-                    400,
-                    "该账号角色设为「发布主号 (publish)」，禁止绑定外部竞品主页监控以免高频巡检牵连主号；请改选「仅采集号 (crawler)」或「混合号 (hybrid)」",
-                )
+            monitor_acc = monitor_account(s, platform, body.account_id, sec_uid=sec_uid, allow_own=True)
             _ensure_creator_monitor_available(
                 s, platform=platform, sec_uid=sec_uid, account_id=body.account_id)
             q = body.video_quality.strip()
-            if q and q not in metadata_service.QUALITY_CHOICES:
-                raise HTTPException(400, f"画质取值无效: {q}")
-            backfill_count = (app_runtime.cfg.engine.monitor_initial_backfill_count
-                              if body.initial_backfill_count is None
-                              else body.initial_backfill_count)
-            if backfill_count < -1 or backfill_count > 1000:
-                raise HTTPException(400, "首次回填数须为 -1(尽可能全量)或 0~1000")
+            if dl:
+                try:
+                    Path(dl).expanduser().mkdir(parents=True, exist_ok=True)
+                except (OSError, ValueError, RuntimeError) as exc:
+                    raise HTTPException(400, f"下载目录不可用: {exc}") from exc
             t = MonitorTarget(platform=platform, target_kind="creator", keyword="",
                               sec_uid=sec_uid, xsec_token=xsec_token,
                               nickname=nickname,
@@ -319,7 +223,7 @@ async def add_monitor(body: TargetIn, request: Request = None):
                               exclude_keywords=metadata_service._dump_meta_tags(
                                   metadata_service._meta_tags(body.exclude_keywords)))
             s.add(t); s.flush()
-            return _target_dict(t)
+            return _target_dict(t, monitor_acc)
 
         payload, _created = submit_once(s, request=request, scope="monitor", body=body, create=create)
         return payload
@@ -396,29 +300,7 @@ async def update_monitor(tid: int, body: TargetUpdate):
         if body.exclude_keywords is not None:
             t.exclude_keywords = metadata_service._dump_meta_tags(metadata_service._meta_tags(body.exclude_keywords))
         if body.account_id is not None:
-            acc = s.get(DouyinAccount, body.account_id)
-            if not acc or acc.platform != t.platform or acc.status != "active":
-                raise HTTPException(400, "账号不存在、登录态失效或与监控平台不匹配")
-            if (t.platform in {"xhs", "rednote", "tiktok", "instagram", "twitter", "facebook", "youtube"}
-                    and not (acc.storage_state or acc.creator_storage_state or acc.cookie)):
-                pname_t = {
-                    "xhs": "小红书", "rednote": "海外小红书",
-                    "instagram": "Instagram", "twitter": "Twitter",
-                    "facebook": "Facebook", "youtube": "YouTube",
-                }.get(t.platform, "TikTok")
-                raise HTTPException(400, f"所选 {pname_t} 账号缺少登录会话，请重新登录")
-            if (
-                str(acc.account_role or "hybrid").strip().lower() == "publish"
-                and not (
-                    (acc.sec_uid and acc.sec_uid == t.sec_uid)
-                    or (acc.uid and acc.uid == t.sec_uid)
-                    or (acc.douyin_id and acc.douyin_id == t.sec_uid)
-                )
-            ):
-                raise HTTPException(
-                    400,
-                    "该账号角色设为「发布主号 (publish)」，禁止绑定外部竞品主页监控以免高频巡检牵连主号；请改选「仅采集号 (crawler)」或「混合号 (hybrid)」",
-                )
+            monitor_account(s, t.platform, body.account_id, sec_uid=t.sec_uid, allow_own=True)
             _ensure_creator_monitor_available(
                 s, platform=t.platform, sec_uid=t.sec_uid,
                 account_id=body.account_id, exclude_id=t.id)
@@ -430,7 +312,15 @@ async def update_monitor(tid: int, body: TargetUpdate):
         if body.tags is not None:
             t.tags = metadata_service._dump_meta_tags(metadata_service._meta_tags(body.tags))
         s.add(t); s.commit(); s.refresh(t)
-        return _target_dict(t)
+        acc_row = s.get(DouyinAccount, t.account_id) if t.account_id else None
+        return _target_dict(t, acc_row)
+
+
+def _ensure_monitor_account_active(s, target: MonitorTarget, *, action: str) -> None:
+    try:
+        monitor_account(s, target.platform, target.account_id, sec_uid=target.sec_uid, allow_own=True)
+    except HTTPException as exc:
+        raise HTTPException(400, f"{action}前请检查绑定账号：{exc.detail}") from None
 
 
 @router.get("/api/monitors")
@@ -443,9 +333,18 @@ async def list_monitors(platform: str | None = None):
         counts = dict(s.exec(select(ContentRecord.target_id, func.count(ContentRecord.id))
                              .where(ContentRecord.target_id.in_([t.id for t in ts]))
                              .group_by(ContentRecord.target_id)).all()) if ts else {}
+        acc_ids = list({int(t.account_id) for t in ts if t.account_id})
+        acc_map = (
+            {
+                int(a.id): a
+                for a in s.exec(select(DouyinAccount).where(DouyinAccount.id.in_(acc_ids))).all()
+                if a.id is not None
+            }
+            if acc_ids else {}
+        )
         out = []
         for t in ts:
-            d = _target_dict(t)
+            d = _target_dict(t, acc_map.get(int(t.account_id)) if t.account_id else None)
             d["content_count"] = counts.get(t.id, 0)
             out.append(d)
         return out
@@ -459,6 +358,8 @@ async def toggle_monitor(tid: int):
             raise HTTPException(404)
         if (t.target_kind or "creator") != "creator" and not t.enabled:
             raise HTTPException(400, "历史关键词监控已下线，无法重新启用；按关键词搜索请使用「关键词采集」")
+        if not t.enabled:
+            _ensure_monitor_account_active(s, t, action="启用监控")
         t.enabled = not t.enabled
         s.add(t); s.commit()
         return {"enabled": t.enabled}
@@ -474,6 +375,7 @@ async def run_now(tid: int, async_mode: bool = False):
             raise HTTPException(404, "监控目标不存在")
         if (target.target_kind or "creator") != "creator":
             raise HTTPException(400, "历史关键词监控已下线，无法继续抓取；按关键词搜索请使用「关键词采集」")
+        _ensure_monitor_account_active(s, target, action="立即抓取")
         label = (
             target.alias
             or target.nickname
@@ -589,12 +491,44 @@ class TargetBatchDeleteIn(BaseModel):
     ids: list[int] = PydanticField(default_factory=list)
 
 
+async def _cleanup_deleted_monitor_downloads(target_ids: list[int]) -> None:
+    """删除监控目标后，停止并清理仍停留在 pending/downloading 的下载任务，保留已下载作品。"""
+    if not target_ids:
+        return
+    stuck_ids: list[int] = []
+    with get_session() as s:
+        rows = s.exec(
+            select(ContentRecord)
+            .where(ContentRecord.target_id.in_(target_ids))
+            .where(ContentRecord.download_status.in_(("pending", "downloading")))
+        ).all()
+        for rec in rows:
+            rec.download_status = "skipped"
+            rec.next_retry_at = None
+            s.add(rec)
+            if rec.id is not None:
+                stuck_ids.append(rec.id)
+        if stuck_ids:
+            s.commit()
+    for tid in target_ids:
+        progress_hub.remove(f"monitor_scan:{tid}")
+    for rid in stuck_ids:
+        if app_runtime.engine is not None and hasattr(app_runtime.engine, "cancel_content_download"):
+            await app_runtime.engine.cancel_content_download(rid, clear_error=False)
+        else:
+            progress_hub.remove(f"download:content:{rid}")
+
+
 @router.delete("/api/monitors/{tid}")
 async def del_monitor(tid: int):
+    existed = False
     with get_session() as s:
         t = s.get(MonitorTarget, tid)
         if t:
             s.delete(t); s.commit()
+            existed = True
+    if existed:
+        await _cleanup_deleted_monitor_downloads([tid])
     return {"ok": True}
 
 
@@ -602,6 +536,7 @@ async def del_monitor(tid: int):
 async def batch_del_monitors(body: TargetBatchDeleteIn):
     target_ids = list(dict.fromkeys(int(i) for i in body.ids if int(i) > 0))
     deleted = 0
+    deleted_ids: list[int] = []
     if target_ids:
         with get_session() as s:
             for tid in target_ids:
@@ -609,7 +544,10 @@ async def batch_del_monitors(body: TargetBatchDeleteIn):
                 if t:
                     s.delete(t)
                     deleted += 1
+                    deleted_ids.append(tid)
             s.commit()
+    if deleted_ids:
+        await _cleanup_deleted_monitor_downloads(deleted_ids)
     return {"ok": True, "deleted": deleted}
 
 
@@ -622,11 +560,21 @@ async def target_contents(tid: int):
         return contents_service._content_records(s, rows)
 
 
-def _target_dict(t: MonitorTarget) -> dict:
+def _target_dict(t: MonitorTarget, acc: DouyinAccount | None = None) -> dict:
     nickname = (tiktok_display_text(t.nickname)
                 if t.platform == "tiktok" else t.nickname)
     if t.platform in {"tiktok", "instagram", "twitter"} and not nickname and t.sec_uid and not t.sec_uid.isdigit():
         nickname = f"@{t.sec_uid}"
+    if t.account_id:
+        account_status = (
+            str(acc.status or "active")
+            if (acc is not None and acc.platform == t.platform)
+            else "missing"
+        )
+        account_nickname = str(acc.nickname or "") if acc is not None else ""
+    else:
+        account_status = ""
+        account_nickname = ""
     return {
         "id": t.id, "platform": t.platform, "target_kind": t.target_kind,
         "keyword": t.keyword,
@@ -648,6 +596,8 @@ def _target_dict(t: MonitorTarget) -> dict:
         "include_keywords": metadata_service._load_meta_tags(t.include_keywords),
         "exclude_keywords": metadata_service._load_meta_tags(t.exclude_keywords),
         "account_id": t.account_id,
+        "account_status": account_status,
+        "account_nickname": account_nickname,
         "last_scan_at": t.last_scan_at.isoformat() if t.last_scan_at else None,
         "next_auto_run_at": utc_iso(row_deadline(t, app_runtime.cfg, kind="monitor")),
         "last_error": t.last_error,

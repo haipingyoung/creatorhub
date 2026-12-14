@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useLayoutEffect, useMemo, useCallback, useRef } from "react";
 import { createPortal } from "react-dom";
-import { Icon, SelectBox } from "../ui/primitives";
+import { Icon, SelectBox, RichPager, paginateSlice } from "../ui/primitives";
+import { selectionMarker } from "../ui/motion";
 import {
   PLATFORMS,
   PF_MAP,
@@ -13,9 +14,17 @@ import {
   safeThumb,
 } from "./constants";
 
+const adsProfileLabel = acc => {
+  const name = String(acc?.external_profile_name || "").trim();
+  const pid = String(acc?.external_profile_id || "").trim();
+  if (name && name.toLowerCase() !== pid.toLowerCase()) return name;
+  if (pid.length > 14) return `${pid.slice(0, 8)}…${pid.slice(-4)}`;
+  return pid || "独立环境";
+};
+
 const HEALTH_FILTERS = [
   { key: "all", label: "全部账号", tone: "neutral" },
-  { key: "invalid", label: "登录失效", tone: "danger" },
+  { key: "invalid", label: "待登录 / 授权", tone: "danger" },
   { key: "proxy_issue", label: "代理故障", tone: "danger" },
   { key: "shared_proxy", label: "共用代理提醒", tone: "warn" },
   { key: "no_proxy", label: "直连风险提醒", tone: "warn" },
@@ -23,6 +32,17 @@ const HEALTH_FILTERS = [
   { key: "unread_dm", label: "有未读私信", tone: "accent" },
   { key: "healthy", label: "健康可用", tone: "ok" },
 ];
+
+const formatRiskReasonLabel = raw => {
+  const txt = String(raw || "").trim();
+  if (!txt) return "";
+  return txt
+    .replace(/^risk:verification_required$/i, "需完成人工安全验证")
+    .replace(/^verification_required\s*[:：]\s*/i, "需人工验证：")
+    .replace(/^risk:auth_invalid$/i, "账号登录态已失效")
+    .replace(/^risk:cooldown$/i, "风控冷却中")
+    .replace(/^risk:proxy_error$/i, "代理连接异常");
+};
 
 const HEALTH_BADGE = {
   healthy: { text: "健康正常", cls: "ok" },
@@ -32,6 +52,37 @@ const HEALTH_BADGE = {
   risk: { text: "风控/冷却", cls: "warn" },
   no_proxy: { text: "本机直连提醒", cls: "warn" },
 };
+
+// A missing role-specific session can coexist with a proxy or cooldown warning.
+const loginIssue = acc => acc.login_issue || (acc.health_state === "invalid"
+  ? { action: "重新登录", scope: "auto", label: "登录失效" } : null);
+
+function accountBadge(acc, filter) {
+  const issue = loginIssue(acc);
+  if (issue && (filter === "invalid" || ["healthy", "invalid"].includes(acc.health_state))) {
+    return { text: issue.label, cls: acc.status === "invalid" ? "danger" : "warn" };
+  }
+  return HEALTH_BADGE[acc.health_state] || HEALTH_BADGE.healthy;
+}
+
+function AccountPrimaryAction({ acc, actions }) {
+  const issue = loginIssue(acc);
+  return issue
+    ? <button type="button" className="sm warning-action" title={issue.label}
+        onClick={() => actions?.relogin?.(acc.id, issue.scope)}>{issue.action}</button>
+    : <button type="button" className="ghost sm" onClick={() => actions?.openBrowser?.(acc.id)}>开浏览器</button>;
+}
+
+function AccountMenuButton({ acc, open, onOpen }) {
+  return (
+    <button type="button" className={`mx-card-more-btn ${open ? "active" : ""}`}
+      data-mx-ctx-trigger={acc.id} onClick={e => onOpen(acc, e, true)}
+      title="更多操作" aria-label={`更多操作：${acc.display_name}`}
+      aria-haspopup="menu" aria-expanded={open}>
+      <Icon name="more" />
+    </button>
+  );
+}
 
 function AccountContextMenu({ menu, items, onClose }) {
   const menuRef = useRef(null);
@@ -217,6 +268,8 @@ export function AccountMatrixCenter({ ctx }) {
 
   // Quick Add Account bar platform selector
   const [loginPf, setLoginPf] = useState(ctx.platform || "douyin");
+  const viewSegRef = useRef(null);
+  useLayoutEffect(() => selectionMarker(viewSegRef.current, "button.active"), []);
 
   // Modals / Inline Wizards
   const [editingMeta, setEditingMeta] = useState(null); // single account meta editor
@@ -233,6 +286,7 @@ export function AccountMatrixCenter({ ctx }) {
   // Sequential Relogin Queue
   const [reloginQueue, setReloginQueue] = useState(null); // { list: [...], index: 0, statusText: '', running: false }
   const reloginPollRef = useRef(null);
+  const reloginEpoch = useRef(0);
 
   useEffect(() => {
     setPfFilter("auto");
@@ -251,9 +305,12 @@ export function AccountMatrixCenter({ ctx }) {
     : ctx.platform;
   const activeLoginPf = ctx.globalMode ? loginPf : (ctx.platform || "douyin");
 
+  const loadSerial = useRef(0);
   const load = useCallback(async () => {
+    const serial = ++loadSerial.current;
     try {
       const res = await matrixApi("/api/matrix/accounts");
+      if (serial !== loadSerial.current) return;
       const items = Array.isArray(res.items) ? res.items : [];
       setPayload({
         items,
@@ -279,7 +336,7 @@ export function AccountMatrixCenter({ ctx }) {
     } catch (_) {
       // keep existing items on transient failure
     } finally {
-      setLoading(false);
+      if (serial === loadSerial.current) setLoading(false);
     }
   }, []);
 
@@ -346,13 +403,27 @@ export function AccountMatrixCenter({ ctx }) {
     return () => {
       clearInterval(timer);
       clearTimeout(sseRefreshTimerRef.current);
+      sseRefreshTimerRef.current = null;
+      loadSerial.current++;
       window.removeEventListener("creatorhub:matrix:refresh", onRefresh);
       window.removeEventListener("creatorhub:account-filter", onPreset);
       window.removeEventListener("creatorhub:progress:update", onProgressUpdate);
       window.removeEventListener("creatorhub:sse:matrix.account_updated", onAccountRowUpdated);
-      clearTimeout(reloginPollRef.current);
     };
   }, [load, ctx.tab, editingMeta, groupModal]);
+
+  useEffect(() => {
+    if (ctx.tab !== "accounts") setReloginQueue(null);
+    return () => {
+      reloginEpoch.current++;
+      clearTimeout(reloginPollRef.current);
+    };
+  }, [ctx.tab]);
+
+  const [tablePage, setTablePage] = useState(1);
+  const [tablePageSize, setTablePageSize] = useState(15);
+  useEffect(() => { setTablePage(1); }, [effectivePf, healthFilter, groupFilter, roleFilter, query, sortBy]);
+  useEffect(() => { setSelectedIds(new Set()); }, [effectivePf, healthFilter, groupFilter, roleFilter, query]);
 
   // Hide legacy 3-column #acc-table UI while keeping DOM nodes intact
   useEffect(() => {
@@ -377,7 +448,9 @@ export function AccountMatrixCenter({ ctx }) {
   const healthCounts = useMemo(() => {
     const c = { all: pfScopedItems.length, invalid: 0, proxy_issue: 0, shared_proxy: 0, risk: 0, no_proxy: 0, unread_dm: 0, healthy: 0 };
     pfScopedItems.forEach(a => {
-      if (c[a.health_state] !== undefined) c[a.health_state]++;
+      if (loginIssue(a)) c.invalid++;
+      if (a.health_state !== "invalid" && c[a.health_state] !== undefined
+        && !(a.health_state === "healthy" && loginIssue(a))) c[a.health_state]++;
       if (a.unread_dm > 0) c.unread_dm++;
     });
     return c;
@@ -389,7 +462,9 @@ export function AccountMatrixCenter({ ctx }) {
       if (healthFilter !== "all") {
         if (healthFilter === "unread_dm") {
           if (!(a.unread_dm > 0)) return false;
-        } else if (a.health_state !== healthFilter) {
+        } else if (healthFilter === "invalid") {
+          if (!loginIssue(a)) return false;
+        } else if (a.health_state !== healthFilter || (healthFilter === "healthy" && loginIssue(a))) {
           return false;
         }
       }
@@ -475,19 +550,7 @@ export function AccountMatrixCenter({ ctx }) {
     });
   };
 
-  const toggleSelectAllVisible = () => {
-    const ids = filteredItems.map(a => a.id);
-    const allIn = ids.length > 0 && ids.every(id => selectedIds.has(id));
-    if (allIn) {
-      setSelectedIds(prev => {
-        const next = new Set(prev);
-        ids.forEach(id => next.delete(id));
-        return next;
-      });
-    } else {
-      setSelectedIds(prev => new Set([...prev, ...ids]));
-    }
-  };
+  const toggleSelectAllVisible = () => toggleGroupSelection(filteredItems);
 
   const refreshEverything = async () => {
     await load();
@@ -597,11 +660,11 @@ export function AccountMatrixCenter({ ctx }) {
       return;
     }
     const opts = typeof window.browserChoiceOptions === "function"
-      ? window.browserChoiceOptions(catalog, { localOnly: false })
+      ? window.browserChoiceOptions(catalog, { localOnly: false, includeAdspower: false })
       : [{ value: "default", label: "跟随全局默认" }, { value: "local", label: "系统 Chrome / Patchright" }];
     const selected = await window.uiSelect?.({
       title: `批量切换浏览器内核（已选 ${selectedIds.size} 个账号）`,
-      hint: "小红书账号若包含在内会自动保持系统 Chrome 原生环境，其余平台切换至所选内核。",
+      hint: "支持批量切换本地 Chrome/Patchright 或 Fingerprint Chromium；AdsPower 需在单个账号中逐一绑定独立环境 ID。",
       options: opts,
       value: "default",
     });
@@ -699,9 +762,11 @@ export function AccountMatrixCenter({ ctx }) {
     const acc = contextMenu.acc;
     const checked = selectedIds.has(acc.id);
     const items = [];
-    if (acc.health_state === "invalid") {
-      items.push({ key: "relogin", icon: "qr", label: "重新扫码补登", onSelect: () => actions?.relogin?.(acc.id) });
-    } else {
+    const issue = loginIssue(acc);
+    if (issue) {
+      items.push({ key: "relogin", icon: "qr", label: issue.action, onSelect: () => actions?.relogin?.(acc.id, issue.scope) });
+    }
+    if (acc.health_state !== "invalid") {
       items.push({
         key: "browser",
         icon: "external",
@@ -714,7 +779,7 @@ export function AccountMatrixCenter({ ctx }) {
     }
     items.push({ key: "hub", icon: "library", label: "查看数据 / 私信", onSelect: () => bridge?.openAccount?.(acc.id) });
     items.push({ key: "refresh", icon: "refresh", label: "刷新资料与登录态", onSelect: () => actions?.refreshProfile?.(acc.id) });
-    if (acc.health_state !== "invalid") {
+    if (!issue) {
       items.push({ key: "relogin-alt", icon: "qr", label: "重新扫码登录", onSelect: () => actions?.relogin?.(acc.id) });
     }
     if (acc.platform === "douyin") {
@@ -736,7 +801,7 @@ export function AccountMatrixCenter({ ctx }) {
     }
     items.push({ key: "fp", icon: "fingerprint", label: "设备指纹配置", onSelect: () => actions?.manageFingerprint?.(acc.id) });
     items.push({ key: "backend", icon: "settings", label: "切换浏览器内核", onSelect: () => actions?.setBrowserBackend?.(acc.id) });
-    if (acc.browser_backend === "fingerprint_chromium") {
+    if (acc.browser_backend === "fingerprint_chromium" || acc.browser_backend === "adspower") {
       items.push({ key: "env-check", icon: "shield", label: "打开环境检测页", onSelect: () => actions?.checkEnvironment?.(acc.id) });
     }
     items.push({ type: "separator" });
@@ -746,9 +811,9 @@ export function AccountMatrixCenter({ ctx }) {
 
   // Sequential Relogin Wizard for invalid accounts
   const startSequentialRelogin = list => {
-    const invalidList = list.filter(a => a.health_state === "invalid" || a.status === "invalid");
+    const invalidList = list.filter(loginIssue);
     if (!invalidList.length) {
-      matrixToast("当前没有需要重新登录的失效账号", "info");
+      matrixToast("当前没有需要补登的账号", "info");
       return;
     }
     const queueObj = { list: invalidList, index: 0, statusText: "准备唤起第 1 个账号登录窗口…", running: true };
@@ -757,21 +822,29 @@ export function AccountMatrixCenter({ ctx }) {
   };
 
   const triggerReloginStep = async (list, idx) => {
+    const epoch = ++reloginEpoch.current;
     clearTimeout(reloginPollRef.current);
     if (idx >= list.length) {
       setReloginQueue(null);
-      matrixToast("连续扫码补登队列已全部完成 ✓", "ok", 5000);
+      matrixToast("补登向导已结束，请以账号列表最新状态为准", "info", 5000);
       refreshEverything();
       return;
     }
     const acc = list[idx];
     setReloginQueue({ list, index: idx, statusText: `正在打开「${acc.display_name}」(${PF_MAP[acc.platform]?.name}) 登录窗口…`, running: true });
     try {
-      const res = await matrixApi(`/api/accounts/${acc.id}/relogin/start?scope=auto`, { method: "POST" });
+      const res = await matrixApi(`/api/accounts/${acc.id}/relogin/start?scope=${loginIssue(acc).scope}`, { method: "POST" });
+      if (epoch !== reloginEpoch.current) return;
       setReloginQueue({ list, index: idx, statusText: "请在弹出的独立浏览器窗口扫码登录，成功后将自动切换下一个账号…", running: true });
       const poll = async () => {
         try {
           const st = await matrixApi(`/api/login/browser/poll?task_id=${encodeURIComponent(res.task_id)}`);
+          if (epoch !== reloginEpoch.current) return;
+          if (st.status === "confirmed" && st.profile_status === "invalid") {
+            setReloginQueue({ list, index: idx, statusText: "登录校验未通过，请重试或跳过", running: false });
+            refreshEverything();
+            return;
+          }
           if (st.status === "confirmed") {
             matrixToast(`「${acc.display_name}」补登成功`, "ok");
             refreshEverything();
@@ -784,11 +857,13 @@ export function AccountMatrixCenter({ ctx }) {
           }
           reloginPollRef.current = setTimeout(poll, 800);
         } catch (_) {
+          if (epoch !== reloginEpoch.current) return;
           setReloginQueue({ list, index: idx, statusText: "状态轮询中断，可手动重试或进入下一个", running: false });
         }
       };
       poll();
     } catch (e) {
+      if (epoch !== reloginEpoch.current) return;
       setReloginQueue({ list, index: idx, statusText: `启动失败：${e.message}`, running: false });
     }
   };
@@ -869,7 +944,7 @@ export function AccountMatrixCenter({ ctx }) {
 
   const loginPfMeta = PF_MAP[activeLoginPf] || PLATFORMS[0];
   const openCount = pfScopedItems.filter(a => a.browser_open).length;
-  const invalidInScope = pfScopedItems.filter(a => a.health_state === "invalid");
+  const invalidInScope = filteredItems.filter(loginIssue);
   const visibleFilterGroups = useMemo(() => {
     if (ctx.globalMode) return payload.groups;
     const usedNames = new Set(pfScopedItems.map(a => a.group_name).filter(Boolean));
@@ -905,13 +980,13 @@ export function AccountMatrixCenter({ ctx }) {
           )}
         </div>
         <div className="mx-add-acc-right">
-          {invalidInScope.length > 0 && (
+          {!reloginQueue && invalidInScope.length > 1 && (
             <button
               type="button"
               className="sm warning-action"
               onClick={() => startSequentialRelogin(invalidInScope)}
             >
-              <Icon name="scan" /><span>连续补登 {invalidInScope.length} 个失效号</span>
+              <Icon name="scan" /><span>逐个补登 {invalidInScope.length} 个账号</span>
             </button>
           )}
           <button
@@ -934,13 +1009,13 @@ export function AccountMatrixCenter({ ctx }) {
             <span className="mx-wizard-status">{reloginQueue.statusText}</span>
           </div>
           <div className="mx-wizard-actions">
-            <button type="button" className="ghost sm" onClick={() => triggerReloginStep(reloginQueue.list, reloginQueue.index)}>
+            <button type="button" className="ghost sm" disabled={reloginQueue.running} onClick={() => triggerReloginStep(reloginQueue.list, reloginQueue.index)}>
               重试当前号
             </button>
             <button type="button" className="ghost sm" onClick={() => triggerReloginStep(reloginQueue.list, reloginQueue.index + 1)}>
               跳过，下一个
             </button>
-            <button type="button" className="ghost sm danger" onClick={() => { clearTimeout(reloginPollRef.current); setReloginQueue(null); }}>
+            <button type="button" className="ghost sm danger" onClick={() => { reloginEpoch.current++; clearTimeout(reloginPollRef.current); setReloginQueue(null); refreshEverything(); }}>
               结束向导
             </button>
           </div>
@@ -1029,6 +1104,7 @@ export function AccountMatrixCenter({ ctx }) {
         {HEALTH_FILTERS.map(f => {
           const cnt = healthCounts[f.key] || 0;
           const active = healthFilter === f.key;
+          if (!cnt && !active && !["all", "invalid"].includes(f.key)) return null;
           return (
             <button
               key={f.key}
@@ -1115,7 +1191,7 @@ export function AccountMatrixCenter({ ctx }) {
           ]}
         />
 
-        <div className="mx-view-seg" role="group" aria-label="账号视图切换">
+        <div className="mx-view-seg" ref={viewSegRef} role="group" aria-label="账号视图切换">
           <button type="button" className={viewMode === "groups" ? "active" : ""} onClick={() => switchView("groups")} title="按跨平台人设或业务分组折叠展示">
             <Icon name="layers" /><span>矩阵分组</span>
           </button>
@@ -1134,7 +1210,7 @@ export function AccountMatrixCenter({ ctx }) {
           <div className="mx-batch-count">
             <b>已勾选 {selectedIds.size} 个账号</b>
             <button type="button" className="ghost sm" onClick={toggleSelectAllVisible}>
-              {filteredItems.every(a => selectedIds.has(a.id)) ? "取消本页全选" : `全选筛选结果 (${filteredItems.length})`}
+              {filteredItems.every(a => selectedIds.has(a.id)) ? "取消全选" : `全选筛选结果 (${filteredItems.length})`}
             </button>
             <button type="button" className="ghost sm" onClick={() => setSelectedIds(new Set())}>清空选择</button>
           </div>
@@ -1214,7 +1290,7 @@ export function AccountMatrixCenter({ ctx }) {
               const collapsed = collapsedGroups.has(gKey);
               const colorDot = GROUP_COLOR_META[bucket.meta.color]?.dot || "#3b82f6";
               const followersSum = bucket.accounts.reduce((s, a) => s + (a.follower_count || 0), 0);
-              const healthyCount = bucket.accounts.filter(a => a.health_state === "healthy").length;
+              const healthyCount = bucket.accounts.filter(a => a.health_state === "healthy" && !loginIssue(a)).length;
               const allGroupChecked = bucket.accounts.length > 0 && bucket.accounts.every(a => selectedIds.has(a.id));
 
               return (
@@ -1273,7 +1349,7 @@ export function AccountMatrixCenter({ ctx }) {
                       <div className="mx-acc-cards">
                         {bucket.accounts.map(acc => {
                           const pf = PF_MAP[acc.platform] || { short: acc.platform, name: acc.platform, color: "#64748b" };
-                          const hb = HEALTH_BADGE[acc.health_state] || HEALTH_BADGE.healthy;
+                          const hb = accountBadge(acc, healthFilter);
                           const role = ROLE_META[acc.account_role] || ROLE_META.hybrid;
                           const checked = selectedIds.has(acc.id);
                           const menuOpenHere = contextMenu?.acc?.id === acc.id;
@@ -1334,18 +1410,7 @@ export function AccountMatrixCenter({ ctx }) {
                                       {acc.douyin_id || `#${acc.id}`}
                                     </small>
                                   </div>
-                                  <button
-                                    type="button"
-                                    className={`mx-card-more-btn ${menuOpenHere ? "active" : ""}`}
-                                    data-mx-ctx-trigger={acc.id}
-                                    onClick={e => openAccountMenu(acc, e, true)}
-                                    title="更多操作（也可右键卡片打开菜单）"
-                                    aria-label={`更多操作：${acc.display_name}`}
-                                    aria-haspopup="menu"
-                                    aria-expanded={menuOpenHere}
-                                  >
-                                    <Icon name="more" />
-                                  </button>
+                                  <AccountMenuButton acc={acc} open={menuOpenHere} onOpen={openAccountMenu} />
                                 </div>
 
                                 <div className="mx-acc-stats-line">
@@ -1355,10 +1420,17 @@ export function AccountMatrixCenter({ ctx }) {
                                 </div>
 
                               <div className="mx-acc-env-line">
-                                <span title={(acc.proxy_warnings && acc.proxy_warnings.length) ? acc.proxy_warnings.join("；") : (acc.proxy || "当前走本机直连")}>
-                                  <Icon name="globe" />
-                                  {acc.has_proxy ? (acc.exit_country || acc.fp_city || acc.proxy) : "⚠️ 本机直连"}
-                                </span>
+                                {acc.browser_backend === "adspower" ? (
+                                  <span title={`网络代理与硬件指纹由 AdsPower 独立环境托管（ID: ${acc.external_profile_id || "-"}）`}>
+                                    <Icon name="monitor" />
+                                    AdsPower · {adsProfileLabel(acc)}
+                                  </span>
+                                ) : (
+                                  <span title={(acc.proxy_warnings && acc.proxy_warnings.length) ? acc.proxy_warnings.join("；") : (acc.proxy || "当前走本机直连")}>
+                                    <Icon name="globe" />
+                                    {acc.has_proxy ? (acc.exit_country || acc.fp_city || acc.proxy) : "⚠️ 本机直连"}
+                                  </span>
+                                )}
                                 {acc.shared_proxy && (
                                   <span className="mx-mini-tag warn" title={(acc.proxy_warnings || []).join("；") || "同平台多账号正共用该代理或出口 IP，建议尽量一号一代理"}>
                                     ⚠️ 共用({acc.shared_proxy_count || 2}号)
@@ -1374,11 +1446,7 @@ export function AccountMatrixCenter({ ctx }) {
                               </div>
 
                               <div className="mx-acc-card-foot">
-                                {acc.health_state === "invalid" ? (
-                                  <button type="button" className="sm warning-action" onClick={() => actions?.relogin?.(acc.id)}>重新扫码</button>
-                                ) : (
-                                  <button type="button" className="ghost sm" onClick={() => actions?.openBrowser?.(acc.id)}>开浏览器</button>
-                                )}
+                                <AccountPrimaryAction acc={acc} actions={actions} />
                                 <button type="button" className="ghost sm" onClick={() => bridge?.openAccount?.(acc.id)}>数据/私信</button>
                                 <button
                                   type="button"
@@ -1406,7 +1474,11 @@ export function AccountMatrixCenter({ ctx }) {
       )}
 
       {/* High-Density Operations DataGrid */}
-      {viewMode === "table" && (
+      {viewMode === "table" && (() => {
+        const tableSlice = paginateSlice(filteredItems, tablePage, tablePageSize);
+        const selectedOnPage = tableSlice.items.filter(a => selectedIds.has(a.id)).length;
+        return (
+        <div className="mx-dense-table-section">
         <div className="table-wrap mx-dense-table-wrap">
           <table className="mx-dense-table" aria-label="多平台账号高密度运维表">
             <thead>
@@ -1414,9 +1486,11 @@ export function AccountMatrixCenter({ ctx }) {
                 <th style={{ width: "38px" }}>
                   <input
                     type="checkbox"
-                    checked={filteredItems.length > 0 && filteredItems.every(a => selectedIds.has(a.id))}
-                    onChange={toggleSelectAllVisible}
-                    aria-label="全选当前列表账号"
+                    checked={selectedOnPage > 0 && selectedOnPage === tableSlice.items.length}
+                    ref={node => { if (node) node.indeterminate = selectedOnPage > 0 && selectedOnPage < tableSlice.items.length; }}
+                    disabled={!tableSlice.items.length}
+                    onChange={() => toggleGroupSelection(tableSlice.items)}
+                    aria-label="全选本页账号"
                   />
                 </th>
                 <th>平台 / 账号身份</th>
@@ -1428,16 +1502,16 @@ export function AccountMatrixCenter({ ctx }) {
               </tr>
             </thead>
             <tbody>
-              {filteredItems.length === 0 ? (
+              {tableSlice.items.length === 0 ? (
                 <tr>
                   <td colSpan={7}>
                     <div className="mx-empty-compact">没有符合当前筛选条件的账号，可点击上方「全部账号」重置筛选。</div>
                   </td>
                 </tr>
               ) : (
-                filteredItems.map(acc => {
+                tableSlice.items.map(acc => {
                   const pf = PF_MAP[acc.platform] || { name: acc.platform, short: acc.platform, color: "#64748b" };
-                  const hb = HEALTH_BADGE[acc.health_state] || HEALTH_BADGE.healthy;
+                  const hb = accountBadge(acc, healthFilter);
                   const role = ROLE_META[acc.account_role] || ROLE_META.hybrid;
                   const checked = selectedIds.has(acc.id);
                   const menuOpenHere = contextMenu?.acc?.id === acc.id;
@@ -1490,10 +1564,17 @@ export function AccountMatrixCenter({ ctx }) {
                       <td>
                         <span className={`mx-st-pill ${hb.cls}`}>{hb.text}</span>
                         {acc.risk_level > 0 && <span className="mx-mini-tag warn" style={{ marginLeft: "4px" }}>L{acc.risk_level}</span>}
-                        {acc.risk_reason && <div className="mut" style={{ fontSize: "11px", marginTop: "3px" }} title={acc.risk_reason}>{acc.risk_reason.slice(0, 28)}</div>}
+                        {acc.risk_reason && <div className="mut mx-clamp-2" style={{ fontSize: "11px", marginTop: "3px", maxWidth: "220px" }} title={formatRiskReasonLabel(acc.risk_reason)}>{formatRiskReasonLabel(acc.risk_reason)}</div>}
                       </td>
                       <td>
-                        {acc.has_proxy ? (
+                        {acc.browser_backend === "adspower" ? (
+                          <div title={`网络与指纹由 AdsPower 环境托管（ID: ${acc.external_profile_id || "-"}）`}>
+                            <span className="mx-mini-tag info">AdsPower 托管</span>
+                            <div className="mut" style={{ fontSize: "11px", marginTop: "2px" }}>
+                              {adsProfileLabel(acc)}
+                            </div>
+                          </div>
+                        ) : acc.has_proxy ? (
                           <div title={(acc.proxy_warnings || []).join("；")}>
                             <code style={{ fontSize: "11.5px" }}>{acc.proxy}</code>
                             <div className="mut" style={{ fontSize: "11px", display: "flex", alignItems: "center", gap: "4px", flexWrap: "wrap" }}>
@@ -1521,29 +1602,9 @@ export function AccountMatrixCenter({ ctx }) {
                         </div>
                       </td>
                       <td className="acttd">
-                        <div className="mx-row-btns">
-                          {acc.health_state === "invalid" ? (
-                            <button type="button" className="sm warning-action" onClick={() => actions?.relogin?.(acc.id)}>补登</button>
-                          ) : (
-                            <button type="button" className="ghost sm" onClick={() => actions?.openBrowser?.(acc.id)}>浏览器</button>
-                          )}
-                          <button type="button" className="ghost sm" onClick={() => bridge?.openAccount?.(acc.id)}>数据</button>
-                          <button
-                            type="button"
-                            className="ghost sm"
-                            onClick={() => setEditingMeta({
-                              id: acc.id, nickname: acc.nickname, platform: acc.platform,
-                              alias: acc.alias || "", group_name: acc.group_name || "",
-                              account_role: acc.account_role || "hybrid",
-                              tagsText: (acc.tags || []).join(", "), pinned: !!acc.pinned,
-                            })}
-                          >
-                            归类
-                          </button>
-                          <button type="button" className="ghost sm" onClick={() => actions?.setProxy?.(acc.id)}>代理</button>
-                          <button type="button" className="ghost sm" onClick={() => actions?.manageFingerprint?.(acc.id)}>指纹</button>
-                          <button type="button" className="ghost sm" onClick={() => actions?.setBrowserBackend?.(acc.id)}>内核</button>
-                          <button type="button" className="ghost sm danger" onClick={() => actions?.delAccount?.(acc.id)} aria-label="删除"><Icon name="trash" /></button>
+                        <div className="mx-account-quick">
+                          <AccountPrimaryAction acc={acc} actions={actions} />
+                          <AccountMenuButton acc={acc} open={menuOpenHere} onOpen={openAccountMenu} />
                         </div>
                       </td>
                     </tr>
@@ -1553,7 +1614,20 @@ export function AccountMatrixCenter({ ctx }) {
             </tbody>
           </table>
         </div>
-      )}
+        <RichPager
+          page={tableSlice.page}
+          pages={tableSlice.pages}
+          total={tableSlice.total}
+          pageSize={tableSlice.pageSize}
+          pageSizes={[10, 15, 30, 50]}
+          unitLabel="个账号"
+          ariaLabel="账号高密度表格分页"
+          onPage={setTablePage}
+          onPageSize={sz => { setTablePageSize(sz); setTablePage(1); }}
+        />
+        </div>
+        );
+      })()}
 
       {/* Live Browser Session Grid Wall */}
       {viewMode === "browsers" && (
@@ -1602,7 +1676,7 @@ export function AccountMatrixCenter({ ctx }) {
                   </div>
                   <div className="mx-bcard-main">
                     <b>{acc.display_name}</b>
-                    <small>{acc.group_name ? `${acc.group_name} · ` : ""}{acc.has_proxy ? acc.proxy : "本机网络"}</small>
+                    <small>{acc.group_name ? `${acc.group_name} · ` : ""}{acc.browser_backend === "adspower" ? `AdsPower · ${adsProfileLabel(acc)}` : (acc.has_proxy ? acc.proxy : "本机网络")}</small>
                   </div>
                   <div className="mx-bcard-actions">
                     <button type="button" className="ghost sm" onClick={() => actions?.openBrowser?.(acc.id)}>

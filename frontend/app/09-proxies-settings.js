@@ -691,6 +691,7 @@ function pollReloginTask(tid) {
         }
         refreshAccounts();
         window.dispatchEvent(new Event("creatorhub:matrix:refresh"));
+        if (CURRENT_TAB === "queue") refreshTaskQueue();
         return;
       } else if (r.status === "expired") {
         clearTimeout(t); toast("超时未登录,请重试", "err"); return;
@@ -719,14 +720,14 @@ async function delAccount(id) {
 // ─── API 兼容矩阵 / 多账号环境隔离 ───
 let TRANSPORT_MATRIX = null;
 function transportModeLabel(mode) {
-  return ({ api: "API 直连", browser: "浏览器", hybrid: "API / CLI → 浏览器回退",
-    cli: "官方 CLI", auto: "原生协议优先", protocol: "仅原生协议",
+  return ({ api: "API 直连", browser: "浏览器", hybrid: "API → 浏览器回退",
+    auto: "原生协议优先", protocol: "仅原生协议",
     manual: "人工草稿", unavailable: "当前不可用", deferred: "已暂缓" })[mode] || mode || "未知";
 }
 function transportModeTag(mode) {
   const safe = ["api", "browser", "hybrid", "manual", "unavailable", "deferred"].includes(mode)
     ? mode
-    : (mode === "cli" ? "api" : "manual");
+    : "manual";
   return `<span class="transport-mode ${safe}">${esc(transportModeLabel(mode))}</span>`;
 }
 function transportSupportTag(enabled, label) {
@@ -1022,15 +1023,17 @@ async function refreshAiSharedChannels() {
     toast("已刷新共享模型渠道列表", "ok", 2200);
   } catch (e) { toast("刷新渠道失败：" + e.message, "err"); }
 }
-async function loadSettings() {
-  globalThis.CreatorHubEngineSettings?.load();
-  globalThis.CreatorHubDouyinCli?.load?.();
-  globalThis.CreatorHubChannelsProtocol?.load?.();
-  globalThis.CreatorHubDiagnostics?.load?.();
-  if (typeof loadTranscriptSettings === "function") loadTranscriptSettings();
-  refreshTransportMatrix();
+async function loadSettings({ full = true, quiet = false } = {}) {
+  if (full) {
+    globalThis.CreatorHubEngineSettings?.load();
+    globalThis.CreatorHubDouyinCli?.load?.();
+    globalThis.CreatorHubChannelsProtocol?.load?.();
+    globalThis.CreatorHubDiagnostics?.load?.();
+    if (typeof loadTranscriptSettings === "function") loadTranscriptSettings();
+    refreshTransportMatrix();
+  }
   try {
-    const s = await api("/api/settings");
+    const s = await api("/api/settings", quiet ? { quiet: true } : undefined);
     const assign = (id, property, value) => {
       if ($(id) && !globalThis.CreatorHubWorkbench?.isDirty?.(id)) $(id)[property] = value;
     };

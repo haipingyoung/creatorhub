@@ -1,7 +1,11 @@
-import React, { useState, useRef, useLayoutEffect } from "react";
+import React, { useState, useEffect, useRef, useLayoutEffect, useMemo } from "react";
 import { Icon, SelectBox } from "../ui/primitives";
 import { matrixApi, matrixToast } from "./constants";
 import { RemixTeleprompterModal } from "./remix-replicate-modal";
+import { RemixSceneGenModal, RemixBatchGenModal } from "./remix-gen-modal";
+import { buildRemixVoiceOptions } from "./remix-setup-modal";
+
+const ACTIVE_GEN_STATES = new Set(["queued", "submitting", "running", "downloading"]);
 
 function fmtClock(sec) {
   const s = Math.max(0, Math.floor(Number(sec || 0)));
@@ -44,11 +48,17 @@ export function RemixStoryboard({
   scenes,
   bilingual,
   activeSceneId,
+  settings = null,
+  asrBusy = false,
   onSelectScene,
   onSeekTo,
   onUpdateScenes,
+  onApplyProjectVoice,
+  onTranscribeAudio,
   onProjectSynced,
   onOpenHubPicker,
+  onOpenMediaGenSettings,
+  onOpenCanvas,
 }) {
   const [dragIdx, setDragIdx] = useState(null);
   const [fileDropIdx, setFileDropIdx] = useState(null);
@@ -59,10 +69,56 @@ export function RemixStoryboard({
   const [ttsInfoMap, setTtsInfoMap] = useState({});
   const [tpOpen, setTpOpen] = useState(false);
   const [srtBusy, setSrtBusy] = useState(false);
+  const [genTargetSceneId, setGenTargetSceneId] = useState("");
+  const [batchGenOpen, setBatchGenOpen] = useState(false);
+  const [liveGenByScene, setLiveGenByScene] = useState({});
   const audioPlayerRef = useRef(null);
   const fileInputRefs = useRef({});
   const batchInputRef = useRef(null);
   const srtInputRef = useRef(null);
+
+  // 实时监听后端 SSE 的 AI 生视频/生图进度，自动在分镜卡片展示进度条并刷新入轨画面
+  useEffect(() => {
+    if (!projectId) return undefined;
+    let alive = true;
+    matrixApi(`/api/remix/mediagen/tasks?project_id=${projectId}&limit=40`)
+      .then(res => {
+        if (!alive || !Array.isArray(res.items)) return;
+        const map = {};
+        for (const t of res.items) {
+          if (t.scene_id && ACTIVE_GEN_STATES.has(t.status) && !map[t.scene_id]) {
+            map[t.scene_id] = t;
+          }
+        }
+        setLiveGenByScene(map);
+      })
+      .catch(() => {});
+
+    const onGenEvt = e => {
+      const t = e.detail;
+      if (!t || Number(t.project_id) !== Number(projectId) || !t.scene_id) return;
+      setLiveGenByScene(prev => {
+        const next = { ...prev };
+        if (ACTIVE_GEN_STATES.has(t.status)) {
+          next[t.scene_id] = t;
+        } else {
+          delete next[t.scene_id];
+        }
+        return next;
+      });
+      if (t.status === "completed") {
+        setBrollVerMap(prev => ({ ...prev, [t.scene_id]: Date.now() }));
+        matrixApi(`/api/remix/projects/${projectId}`)
+          .then(p => p?.spec && onProjectSynced?.(p))
+          .catch(() => {});
+      }
+    };
+    window.addEventListener("creatorhub:sse:remix_gen_updated", onGenEvt);
+    return () => {
+      alive = false;
+      window.removeEventListener("creatorhub:sse:remix_gen_updated", onGenEvt);
+    };
+  }, [projectId, onProjectSynced]);
 
   const list = Array.isArray(scenes) ? scenes : [];
   const primaryOrigSource = list.find(s => s.audio_source_path && !isSeedOrEmptyPath(s.audio_source_path))?.audio_source_path
@@ -410,6 +466,24 @@ export function RemixStoryboard({
 
   const allOriginal = list.length > 0 && list.every(s => (s.audio_mode || "original_keep") === "original_keep");
   const allTts = list.length > 0 && list.every(s => s.audio_mode === "tts_replace");
+  const anyTts = list.some(s => s.audio_mode === "tts_replace");
+  const voiceCatalog = useMemo(() => buildRemixVoiceOptions(settings), [settings]);
+  const uniformVoice = useMemo(() => {
+    if (!list.length) return "";
+    const first = String(list[0]?.narration?.voice || "").trim();
+    return list.every(s => String(s?.narration?.voice || "").trim() === first) ? first : "__mixed__";
+  }, [list]);
+  const batchVoiceOptions = useMemo(() => {
+    const base = voiceCatalog.options;
+    if (uniformVoice === "__mixed__") {
+      return [{ value: "__mixed__", label: "多音色混排（点选统一全片）" }, ...base];
+    }
+    if (uniformVoice && !base.some(o => o.value === uniformVoice)) {
+      return [...base, { value: uniformVoice, label: voiceCatalog.labelOf(uniformVoice) }];
+    }
+    return base;
+  }, [voiceCatalog, uniformVoice]);
+  const showBatchVoicePicker = voiceCatalog.customCount > 0 || anyTts || Boolean(settings?.tts_enabled);
   const totalSec = list.reduce((sum, s) => {
     if (s.enabled === false) return sum;
     const span = Math.max(0.5, Number(s.visual?.end_sec || 0) - Number(s.visual?.start_sec || 0));
@@ -462,6 +536,16 @@ export function RemixStoryboard({
                   <span>素材库</span>
                 </button>
               )}
+              <button
+                type="button"
+                className="rx-sb-ai-gen-btn"
+                disabled={!projectId || !list.length}
+                onClick={() => setBatchGenOpen(true)}
+                title="调用即梦 / 可灵 / MiniMax H3 / 聚合中转 API 批量为分镜生成全新原创画面"
+              >
+                <Icon name="sparkles" />
+                <span>AI 生片</span>
+              </button>
             </div>
 
             <div className="rx-sb-tool-grp" role="group" aria-label="分镜编排工具">
@@ -511,6 +595,17 @@ export function RemixStoryboard({
                   if (f) handleImportSrtFile(f);
                 }}
               />
+              {onTranscribeAudio && (
+                <button
+                  type="button"
+                  disabled={asrBusy || srtBusy || !projectId}
+                  onClick={() => onTranscribeAudio({ force: false })}
+                  title="调用已配置的语音转写（ASR / 多模态音频）识别视频真实原声并回填精确时间轴字幕"
+                >
+                  <Icon name="sparkles" />
+                  <span>{asrBusy ? "识别中…" : "识别字幕"}</span>
+                </button>
+              )}
               <button
                 type="button"
                 disabled={srtBusy || !projectId}
@@ -530,6 +625,30 @@ export function RemixStoryboard({
                 <span>导 SRT</span>
               </button>
             </div>
+
+            {showBatchVoicePicker && (
+              <div className="rx-sb-voice-picker" title="一键切换全片 AI 配音音色（含所有自定义复刻音色，无需去设置改默认音色）">
+                <SelectBox
+                  value={uniformVoice}
+                  onChange={val => {
+                    if (val === "__mixed__") return;
+                    if (onApplyProjectVoice) {
+                      onApplyProjectVoice(val, { enableTts: false });
+                    } else {
+                      onUpdateScenes(
+                        list.map(s => ({
+                          ...s,
+                          narration: { ...(s.narration || {}), voice: val },
+                        }))
+                      );
+                      matrixToast(`已将全片音色切换为「${voiceCatalog.labelOf(val)}」`, "ok", 2400);
+                    }
+                  }}
+                  ariaLabel="全片 AI 配音音色快选"
+                  options={batchVoiceOptions}
+                />
+              </div>
+            )}
 
             <div className="rx-sb-batch-seg" role="group" aria-label="全片声音模式切换">
               <button
@@ -731,6 +850,15 @@ export function RemixStoryboard({
                           库
                         </button>
                       )}
+                      <button
+                        type="button"
+                        className="is-ai-gen"
+                        disabled={!projectId || brollBusyId === sc.id || batchBusy}
+                        onClick={() => setGenTargetSceneId(sc.id)}
+                        title="用即梦 / 可灵 / MiniMax H3 / 中转 API 生成本镜视频或图片（支持沿用上一镜尾帧与多次抽卡）"
+                      >
+                        AI
+                      </button>
                     </div>
                   </div>
                 </div>
@@ -752,6 +880,11 @@ export function RemixStoryboard({
                     <div className="rx-sb-meta-pills">
                       <span className="rx-meta-chip">{clipSpan}s</span>
                       {visKind === "title_card" && <span className="rx-meta-chip is-gold">大字金句卡</span>}
+                      {sc.visual?.gen_meta?.model && (
+                        <span className="rx-meta-chip is-accent" title={`由 ${sc.visual.gen_meta.model} 生成`}>
+                          ✦ {sc.visual.gen_meta.model}
+                        </span>
+                      )}
                       {hasCustomBroll && <span className="rx-meta-chip is-accent">插播画面</span>}
                       {visKind === "video_clip" && zoomVal >= 1.08 && (
                         <span className="rx-meta-chip is-accent">特写 {zoomVal.toFixed(2)}x</span>
@@ -760,7 +893,11 @@ export function RemixStoryboard({
                         <span className="rx-meta-chip is-accent">动态推拉</span>
                       )}
                       {transType !== "none" && <span className="rx-meta-chip">转场</span>}
-                      {isTts && <span className="rx-meta-chip is-accent">AI 配音</span>}
+                      {isTts && (
+                        <span className="rx-meta-chip is-accent">
+                          {sc.narration?.voice ? `🎙 ${voiceCatalog.labelOf(sc.narration.voice)}` : "AI 配音"}
+                        </span>
+                      )}
                       {isMuted && visKind !== "title_card" && <span className="rx-meta-chip">静音</span>}
                       {speedVal !== 1 && <span className="rx-meta-chip">{speedVal}x</span>}
                       {calloutTxt && <span className="rx-meta-chip is-gold">✦ {calloutTxt}</span>}
@@ -789,6 +926,18 @@ export function RemixStoryboard({
                         onChange={e => patchScene(idx, d => { d.visual.card_body = e.target.value; return d; })}
                         placeholder="卡片副文金句（精炼有力的一句话）…"
                       />
+                    </div>
+                  )}
+
+                  {liveGenByScene[sc.id] && (
+                    <div className="rx-sb-live-gen" onClick={e => e.stopPropagation()}>
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" }}>
+                        <span>✦ {liveGenByScene[sc.id].stage_label || "AI 云端生成中…"}</span>
+                        <button type="button" className="rx-text-action" onClick={() => setGenTargetSceneId(sc.id)}>查看</button>
+                      </div>
+                      <div className="progress-track is-compact">
+                        <div className="progress-fill" style={{ width: `${Math.max(8, liveGenByScene[sc.id].progress_pct || 12)}%` }} />
+                      </div>
                     </div>
                   )}
 
@@ -1075,6 +1224,19 @@ export function RemixStoryboard({
 
                   {isTts && (
                     <div className="rx-sb-tts-ctrl">
+                      <div className="rx-ins-item rx-sb-scene-voice">
+                        <span className="rx-ins-lbl">配音音色</span>
+                        <SelectBox
+                          value={String(sc.narration?.voice || "")}
+                          onChange={val => patchScene(idx, d => {
+                            d.narration = d.narration || {};
+                            d.narration.voice = val;
+                            return d;
+                          })}
+                          ariaLabel="该分镜配音音色"
+                          options={buildRemixVoiceOptions(settings, sc.narration?.voice || "").options}
+                        />
+                      </div>
                       {ttsStat && (
                         <span className="mut" style={{ fontSize: "11px" }}>
                           {ttsStat.duration}s{ttsStat.cached ? "·缓存" : ""}
@@ -1103,6 +1265,41 @@ export function RemixStoryboard({
         onClose={() => setTpOpen(false)}
         title={projectTitle || "分镜脚本滚屏提词跟拍器"}
         items={list.filter(s => s.enabled !== false)}
+      />
+
+      <RemixSceneGenModal
+        open={Boolean(genTargetSceneId)}
+        onClose={() => setGenTargetSceneId("")}
+        projectId={projectId}
+        scene={list.find(s => s.id === genTargetSceneId) || null}
+        prevScene={(() => {
+          const i = list.findIndex(s => s.id === genTargetSceneId);
+          return i > 0 ? list[i - 1] : null;
+        })()}
+        aspect={spec?.canvas?.aspect || "9:16"}
+        settings={settings}
+        onOpenSettings={onOpenMediaGenSettings}
+        onProjectSynced={proj => {
+          setBrollVerMap(prev => ({ ...prev, [genTargetSceneId]: Date.now() }));
+          onProjectSynced?.(proj);
+        }}
+      />
+
+      <RemixBatchGenModal
+        open={batchGenOpen}
+        onClose={() => setBatchGenOpen(false)}
+        projectId={projectId}
+        scenes={list}
+        aspect={spec?.canvas?.aspect || "9:16"}
+        settings={settings}
+        onOpenSettings={onOpenMediaGenSettings}
+        onSubmitted={tasks => {
+          const nextMap = {};
+          (tasks || []).forEach(t => {
+            if (t.scene_id && ACTIVE_GEN_STATES.has(t.status)) nextMap[t.scene_id] = t;
+          });
+          setLiveGenByScene(prev => ({ ...prev, ...nextMap }));
+        }}
       />
     </div>
   );

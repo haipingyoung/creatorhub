@@ -8,52 +8,24 @@ import json
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field as PydanticField
-from sqlalchemy import func, or_
+from sqlalchemy import func, or_, update
 from sqlmodel import select
 
 from app import runtime as app_runtime
 from app.db import get_session
-from app.models import DouyinAccount, KeywordCollectionComment, KeywordCollectionContent, KeywordCollectionJob
+from app.models import KeywordCollectionComment, KeywordCollectionContent, KeywordCollectionJob
 from app.operations import record_account_operation
 from app.progress_hub import progress_hub
 from app.services import collections as collections_service
 from app.services import contents as contents_service
+from app.services import login_sessions as login_sessions_service
 from app.services import metadata as metadata_service
 from app.services import share_downloads as share_downloads_service
 from app.services import thumb_cache
+from app.services.task_rules import resolve_collection_account_id
 from app.submissions import submit_once
 
 router = APIRouter()
-
-
-def _collection_requires_account(platform: str, source_type: str = "keyword") -> bool:
-    """视频号关键词采集走本机微信通道，无需网页创作者助手登录态。"""
-    return platform != "shipinhao"
-
-
-def _resolve_collection_account_id(
-    session, *, platform: str, source_type: str = "keyword", requested_id: int | None
-) -> int:
-    acc_id = int(requested_id or 0)
-    account = session.get(DouyinAccount, acc_id) if acc_id else None
-    if (
-        account is not None
-        and str(account.account_role or "hybrid").strip().lower() == "publish"
-    ):
-        raise HTTPException(
-            400,
-            "该账号角色设为「发布主号 (publish)」，已物理禁止执行外部关键词采集以免连坐主号；请改用「仅采集号 (crawler)」或「混合号 (hybrid)」",
-        )
-    if _collection_requires_account(platform, source_type):
-        if (not account or account.platform != platform
-                or account.status != "active" or not account.storage_state):
-            raise HTTPException(400, "所选账号不存在、登录态失效或与平台不匹配")
-        return account.id
-    if account is not None and account.platform != platform:
-        raise HTTPException(400, "所选账号与当前采集平台不匹配")
-    if account is not None and account.status == "active" and account.storage_state:
-        return account.id
-    return 0
 
 
 @router.post("/api/collections")
@@ -61,7 +33,7 @@ async def create_keyword_collection(body: collections_service.KeywordCollectionI
     with get_session() as session:
         def create():
             platform, keywords, quality, download_dir, options = collections_service._validated_collection_input(body)
-            account_id = _resolve_collection_account_id(
+            account_id = resolve_collection_account_id(
                 session,
                 platform=platform,
                 source_type=options["source_type"],
@@ -89,6 +61,15 @@ async def create_keyword_collection(body: collections_service.KeywordCollectionI
     return payload
 
 
+def _reset_comment_progress(session, job_id: int) -> None:
+    # 仅清除本轮采集断点。保留历史评论，由写入端按评论 ID 去重。
+    session.execute(
+        update(KeywordCollectionContent)
+        .where(KeywordCollectionContent.job_id == job_id, KeywordCollectionContent.comments_complete.is_(True))
+        .values(comments_complete=False)
+    )
+
+
 @router.put("/api/collections/{job_id}")
 async def update_keyword_collection(job_id: int, body: collections_service.KeywordCollectionIn):
     """修改已结束任务的配置；历史作品/评论保留，续跑时按任务去重。"""
@@ -103,13 +84,16 @@ async def update_keyword_collection(job_id: int, body: collections_service.Keywo
             raise HTTPException(400, "采集任务创建后不能变更平台")
         if job.status in {"pending", "running"}:
             raise HTTPException(409, "等待或执行中的任务请先取消，再编辑配置")
-        account_id = _resolve_collection_account_id(
+        account_id = resolve_collection_account_id(
             session,
             platform=platform,
             source_type=options["source_type"],
             requested_id=body.account_id,
         )
 
+        if (job.max_comments_per_content != body.max_comments_per_content
+                or job.include_replies != body.include_replies):
+            _reset_comment_progress(session, job_id)
         job.account_id = account_id
         job.keywords = json.dumps(keywords, ensure_ascii=False)
         job.max_contents_per_keyword = body.max_contents_per_keyword
@@ -167,7 +151,11 @@ async def list_keyword_collection_contents(job_id: int, keyword: str = "",
             raise HTTPException(404, "采集任务不存在")
         filters = [KeywordCollectionContent.job_id == job_id]
         if keyword:
-            filters.append(KeywordCollectionContent.keyword == keyword)
+            filters.append(or_(
+                KeywordCollectionContent.keyword == keyword,
+                KeywordCollectionContent.matched_keywords.contains(
+                    json.dumps(keyword, ensure_ascii=False), autoescape=True),
+            ))
         if download_status:
             filters.append(KeywordCollectionContent.download_status == download_status)
         terms = contents_service._content_search_terms(q)
@@ -179,9 +167,12 @@ async def list_keyword_collection_contents(job_id: int, keyword: str = "",
                 clauses.append(func.lower(KeywordCollectionContent.aweme_id).contains(lowered, autoescape=True))
                 clauses.append(func.lower(KeywordCollectionContent.author_name).contains(lowered, autoescape=True))
                 clauses.append(func.lower(KeywordCollectionContent.keyword).contains(lowered, autoescape=True))
+                clauses.append(func.lower(KeywordCollectionContent.matched_keywords).contains(lowered, autoescape=True))
             filters.append(or_(*clauses))
         count_stmt = select(func.count(KeywordCollectionContent.id)).where(*filters)
         total = int(session.exec(count_stmt).one() or 0)
+        pages = max(1, (total + page_size - 1) // page_size)
+        page = min(page, pages)
         rows = session.exec(
             select(KeywordCollectionContent).where(*filters)
             .order_by(KeywordCollectionContent.created_at.desc())
@@ -190,7 +181,7 @@ async def list_keyword_collection_contents(job_id: int, keyword: str = "",
         return {
             "items": [collections_service._collection_content_dict(row) for row in rows],
             "page": page, "page_size": page_size, "total": total,
-            "pages": max(1, (total + page_size - 1) // page_size),
+            "pages": pages, "has_prev": page > 1, "has_next": page < pages,
         }
 
 
@@ -373,6 +364,8 @@ async def batch_download_keyword_collection_contents(job_id: int, body: Collecti
 async def list_keyword_collection_comments(job_id: int, content_id: int | None = None,
                                            q: str = "", ip_label: str = "",
                                            user_sec_uid: str = "",
+                                           reply_type: str = "",
+                                           sort: str = "latest",
                                            dedupe_users: bool = False,
                                            paginate: bool = False, page: int = 1,
                                            page_size: int = 50, limit: int = 300):
@@ -382,9 +375,9 @@ async def list_keyword_collection_comments(job_id: int, content_id: int | None =
     with get_session() as session:
         job, statement = collections_service._collection_comment_query(
             session, job_id, content_id=content_id, q=q, ip_label=ip_label,
-            user_sec_uid=user_sec_uid, dedupe_users=dedupe_users)
-        ordering = (KeywordCollectionComment.create_time.desc(),
-                    KeywordCollectionComment.id.desc())
+            user_sec_uid=user_sec_uid, dedupe_users=dedupe_users,
+            reply_type=reply_type)
+        ordering = collections_service._collection_comment_ordering(sort)
         if not paginate:
             rows = session.exec(statement.order_by(*ordering).limit(limit)).all()
             return collections_service._collection_comment_payloads(session, rows)
@@ -392,16 +385,34 @@ async def list_keyword_collection_comments(job_id: int, content_id: int | None =
             select(func.count()).select_from(statement.subquery())
         ).one())
         pages = max(1, (total + page_size - 1) // page_size)
+        page = min(page, pages)
         rows = session.exec(
             statement.order_by(*ordering)
             .offset((page - 1) * page_size)
             .limit(page_size)
         ).all()
+        content_summary = None
+        if content_id is not None:
+            content_row = session.get(KeywordCollectionContent, content_id)
+            if content_row and content_row.job_id == job_id:
+                content_summary = {
+                    "id": content_row.id,
+                    "aweme_id": content_row.aweme_id,
+                    "platform": content_row.platform,
+                    "keyword": "、".join(content_row.source_keywords),
+                    "desc": content_row.desc or "",
+                    "author_name": content_row.author_name or "",
+                    "like_count": content_row.like_count,
+                    "comment_count": content_row.comment_count,
+                    "collected_comment_count": content_row.collected_comment_count,
+                    "url": collections_service._collection_content_url(content_row),
+                }
         return {
             "items": collections_service._collection_comment_payloads(session, rows),
             "total": total, "page": page, "page_size": page_size,
             "pages": pages, "has_prev": page > 1, "has_next": page < pages,
             "job_id": job_id, "content_id": content_id,
+            "platform": job.platform, "content": content_summary,
         }
 
 
@@ -432,6 +443,21 @@ async def cancel_keyword_collection(job_id: int):
             if refreshed is not None:
                 payload = collections_service._collection_job_dict(refreshed)
     elif payload.get("status") == "canceled":
+        settled_cids: list[int] = []
+        with get_session() as session:
+            for crow in session.exec(
+                select(KeywordCollectionContent)
+                .where(KeywordCollectionContent.job_id == job_id)
+                .where(KeywordCollectionContent.download_status.in_(("pending", "downloading")))
+            ).all():
+                crow.download_status = "skipped"
+                session.add(crow)
+                if crow.id is not None:
+                    settled_cids.append(crow.id)
+            if settled_cids:
+                session.commit()
+        for cid in settled_cids:
+            progress_hub.remove(f"download:collection:{cid}")
         progress_hub.unregister_cancel(f"collection:{job_id}")
         progress_hub.update_if_exists(
             f"collection:{job_id}",
@@ -452,8 +478,13 @@ async def cancel_keyword_collection(job_id: int):
     return payload
 
 
+class CollectionRetryIn(BaseModel):
+    original_account_id: int
+    account_id: int = PydanticField(ge=0)
+
+
 @router.post("/api/collections/{job_id}/retry")
-async def retry_keyword_collection(job_id: int):
+async def retry_keyword_collection(job_id: int, body: CollectionRetryIn | None = None):
     with get_session() as session:
         job = session.get(KeywordCollectionJob, job_id)
         if not job:
@@ -462,19 +493,56 @@ async def retry_keyword_collection(job_id: int):
             raise HTTPException(400, "历史非关键词采集任务已下线，无法续跑；请新建关键词采集任务或前往「主页作品监控」")
         if job.status in {"pending", "running"}:
             raise HTTPException(409, "任务仍在等待或执行中")
+        original_id = int(job.account_id or 0)
+        if body and (job.status not in {"failed", "partial"} or body.original_account_id != original_id):
+            raise HTTPException(409, "任务或绑定账号已变化，请刷新队列后重试")
+        account_id = resolve_collection_account_id(
+            session, platform=job.platform, requested_id=body.account_id if body else original_id)
+
+    browser_synced = False
+    if account_id and account_id == original_id and await login_sessions_service.has_active_open_browser(account_id):
+        browser_synced = await login_sessions_service.close_open_browser_for_account(
+            account_id, nudge=False)
+
+    with get_session() as session:
+        job = session.get(KeywordCollectionJob, job_id)
+        if not job:
+            raise HTTPException(404, "采集任务不存在")
+        if job.status in {"pending", "running"}:
+            raise HTTPException(409, "任务仍在等待或执行中")
+        if int(job.account_id or 0) != original_id or (body and job.status not in {"failed", "partial"}):
+            raise HTTPException(409, "任务状态已变化，请刷新后重试")
+        job.account_id = resolve_collection_account_id(session, platform=job.platform, requested_id=account_id)
+        try:
+            total_keywords = len(json.loads(job.keywords or "[]"))
+        except (TypeError, ValueError, json.JSONDecodeError):
+            total_keywords = 0
+        saved_done = max(0, int(job.processed_keyword_count or 0))
+        keep_progress = (
+            job.status in {"partial", "failed", "canceled"}
+            and 0 < saved_done < total_keywords
+        )
+        if job.status == "done":
+            _reset_comment_progress(session, job_id)
         job.status = "pending"
         job.current_keyword = ""
         job.current_step = "等待继续"
-        job.processed_keyword_count = 0
+        job.processed_keyword_count = saved_done if keep_progress else 0
         job.current_item_index = 0
         job.current_item_total = 0
         job.error_count = 0
         job.error = ""
+        job.blocked_reason = ""
+        job.blocked_signal = ""
+        job.blocked_operation = ""
+        job.blocked_at = None
+        job.next_allowed_at = None
         job.cancel_requested = False
         job.started_at = None
         job.finished_at = None
         session.add(job); session.commit(); session.refresh(job)
         payload = collections_service._collection_job_dict(job)
+    payload["browser_synced"] = browser_synced
     progress_hub.remove(f"collection:{job_id}")
     if app_runtime.engine:
         app_runtime.engine.enqueue_collection_job(job_id)
@@ -563,32 +631,38 @@ async def batch_delete_keyword_collections(body: CollectionBatchDeleteIn):
 def export_keyword_collection(job_id: int, content_id: int | None = None,
                               q: str = "", ip_label: str = "",
                               user_sec_uid: str = "",
+                              reply_type: str = "",
+                              sort: str = "latest",
                               dedupe_users: bool = False):
     with get_session() as session:
         job, statement = collections_service._collection_comment_query(
             session, job_id, content_id=content_id, q=q, ip_label=ip_label,
-            user_sec_uid=user_sec_uid, dedupe_users=dedupe_users)
+            user_sec_uid=user_sec_uid, dedupe_users=dedupe_users,
+            reply_type=reply_type)
+        ordering = collections_service._collection_comment_ordering(sort)
         comments = session.exec(statement.order_by(
-            KeywordCollectionComment.aweme_id,
-            KeywordCollectionComment.create_time.desc(),
-            KeywordCollectionComment.id.desc())).all()
+            KeywordCollectionComment.aweme_id, *ordering)).all()
         filters = [("评论范围", "当前作品" if content_id is not None else "全部作品")]
         if (q or "").strip():
             filters.append(("评论关键词", (q or "").strip()))
         if (ip_label or "").strip():
             filters.append(("地区", (ip_label or "").strip()))
         if (user_sec_uid or "").strip():
-            filters.append(("用户 sec_uid", (user_sec_uid or "").strip()))
+            filters.append(("用户标识", (user_sec_uid or "").strip()))
+        if reply_type == "top":
+            filters.append(("评论类型", "仅主评论"))
+        elif reply_type == "reply":
+            filters.append(("评论类型", "仅回复"))
         if dedupe_users:
-            filters.append(("用户去重", "按 sec_uid 保留最新评论"))
+            filters.append(("用户去重", "按用户标识保留最新评论"))
         all_filtered_statement = collections_service._collection_comment_query(
             session, job_id, content_id=content_id, q=q, ip_label=ip_label,
-            user_sec_uid=user_sec_uid, dedupe_users=False)[1]
-        lead_comments = session.exec(all_filtered_statement.order_by(
-            KeywordCollectionComment.create_time.desc(),
-            KeywordCollectionComment.id.desc())).all()
+            user_sec_uid=user_sec_uid, dedupe_users=False,
+            reply_type=reply_type)[1]
+        lead_comments = session.exec(all_filtered_statement.order_by(*ordering)).all()
         has_filters = bool((q or "").strip() or (ip_label or "").strip()
                            or (user_sec_uid or "").strip()
+                           or reply_type in {"top", "reply"}
                            or content_id is not None or dedupe_users)
         if has_filters:
             referenced_ids = {row.content_id for row in lead_comments}

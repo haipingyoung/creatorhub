@@ -7,6 +7,7 @@ import logging
 import re
 import time
 from typing import Dict, List, Tuple
+from urllib.parse import urlsplit
 
 _log = logging.getLogger("creatorhub.browser.tiktok")
 
@@ -383,10 +384,26 @@ async def _page_signer_capabilities(page) -> dict:
         return {}
 
 
+def _is_tiktok_region_blocked_url(url: str) -> bool:
+    raw = str(url or "").strip()
+    if not raw:
+        return False
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").lower()
+    if host and not (host == "tiktok.com" or host.endswith(".tiktok.com")):
+        return False
+    return (parsed.path or "").rstrip("/").lower() == "/about"
+
+
 async def _page_failure(page) -> str:
     current = str(getattr(page, "url", "") or "").lower()
     if "/login" in current or "login?" in current:
         return "logged_out:登录态失效,请重新登录"
+    if _is_tiktok_region_blocked_url(current):
+        return "region_blocked:TikTok 当前出口地区不支持访问(已跳转 /about)，请更换支持地区的代理节点"
     try:
         body = (await page.locator("body").inner_text(timeout=1500)).lower()
     except Exception:
@@ -839,11 +856,49 @@ async def fetch_tiktok_self_profile(
                         )
                 await _capture_state(getattr(page, "context", None))
                 return profile, "", False
+            has_session_cookie = None
+            try:
+                ctx_obj = getattr(page, "context", None)
+                if ctx_obj is not None:
+                    cookies = await ctx_obj.cookies("https://www.tiktok.com/")
+                    has_session_cookie = any(
+                        c.get("name") in ("sessionid", "sessionid_ss", "sid_tt")
+                        and c.get("value")
+                        for c in cookies
+                    )
+            except Exception:
+                has_session_cookie = None
+            has_login_btn = None
+            try:
+                has_login_btn = bool(await page.evaluate("""() => {
+                  const btn = document.querySelector('#header-login-button, [data-e2e="top-login-button"]');
+                  if (!btn) return false;
+                  const r = btn.getBoundingClientRect();
+                  return r.width > 0 && r.height > 0;
+                }"""))
+            except Exception:
+                has_login_btn = None
+
+            if has_session_cookie is False:
+                _log.warning(
+                    "TikTok 浏览器会话缺少登录 Cookie account=%s final_url=%s headed=%s",
+                    identity.account_id, final_url, is_headed,
+                )
+                return None, "logged_out:TikTok 登录态已失效(缺少会话 Cookie)，请重新登录", False
+            if bool(context) and (has_login_btn is True or is_headed):
+                _log.warning(
+                    "TikTok 首页已加载但呈未登录态 account=%s status=%d final_url=%s headed=%s login_btn=%s",
+                    identity.account_id, http_status, final_url, is_headed, has_login_btn,
+                )
+                return None, "logged_out:TikTok 首页呈未登录态，请重新登录", False
+
             _log.warning(
-                "TikTok 首页未读取到登录账号资料 account=%s status=%d final_url=%s headed=%s block_media=%s has_rehydration=%s has_ctx=%s",
+                "TikTok 首页未读取到登录账号资料 account=%s status=%d final_url=%s headed=%s block_media=%s has_rehydration=%s has_ctx=%s login_btn=%s session_cookie=%s",
                 identity.account_id, http_status, final_url, is_headed, block_media,
                 bool(isinstance(diag, dict) and diag.get("has_el")),
                 bool(context),
+                has_login_btn,
+                has_session_cookie,
             )
             return None, "TikTok 首页未读取到登录账号资料", (not is_headed)
         except Exception as exc:
@@ -983,5 +1038,136 @@ async def fetch_tiktok_comments(
             identity.account_id, aweme_id, exc,
         )
         return list(collected.values())[:max_comments], f"TikTok 评论抓取失败: {exc}"
+    finally:
+        await _close_tiktok_page(mgr, identity, page)
+
+
+async def fetch_tiktok_home_feed(
+    mgr: BrowserManager,
+    identity: Identity,
+    *,
+    max_results: int = 20,
+    max_scrolls: int = 3,
+    settle_ms: int = 2800,
+    block_media: bool = False,
+) -> Tuple[List[dict], str]:
+    """在账号隔离浏览器中打开 TikTok For You 首页并拦截 /api/recommend/item_list/ 推荐流。"""
+    import random
+
+    limit = max(1, min(35, int(max_results or 20)))
+    rounds = max(1, min(4, int(max_scrolls or 3)))
+    collected: Dict[str, dict] = {}
+    error = ""
+    risk_hit = ""
+
+    async def _run_on_page(page) -> Tuple[List[dict], str]:
+        nonlocal risk_hit
+
+        async def on_response(response):
+            nonlocal risk_hit
+            url = str(response.url or "")
+            if not any(m in url for m in (
+                "/api/recommend/item_list",
+                "/api/explore/item_list",
+                "/api/repost/item_list",
+            )):
+                return
+            if response.status in (403, 429):
+                risk_hit = f"http_{response.status}:TikTok 推荐流触发风控限制"
+                return
+            try:
+                payload = await response.json()
+            except Exception:
+                return
+            if not isinstance(payload, dict):
+                return
+            sc = payload.get("statusCode") if "statusCode" in payload else payload.get("status_code")
+            if sc in (10000, 10201, 10204):
+                risk_hit = f"verification_required:TikTok statusCode={sc}"
+                return
+            for raw in _walk_lists(payload, ("itemList", "items", "aweme_list")):
+                item = _tiktok_item(raw)
+                if item.get("isAd") or item.get("adAuthorization"):
+                    continue
+                iid = _tiktok_item_id(item)
+                if iid:
+                    _store_tiktok_item(collected, iid, item)
+
+        page.on("response", on_response)
+        try:
+            http_status, final_url = await _goto_tiktok(page, "https://www.tiktok.com/foryou", timeout=35000)
+            if http_status in (403, 429):
+                return [], f"http_{http_status}:TikTok 推荐页被拦截"
+            if _is_recoverable_nav_error(http_status=http_status) and not collected:
+                return [], f"TikTok 推荐页加载失败: HTTP {http_status}"
+            if "/about" in final_url.lower():
+                return [], "region_blocked:TikTok 地区受限（/about），请检查海外住宅代理"
+            await human_wait(page, max(2400, int(settle_ms)))
+            failure = await _page_failure(page)
+            if failure:
+                return list(collected.values())[:limit], failure
+
+            for payload in await _page_hydration_payloads(page):
+                for raw in _walk_lists(payload, ("itemList", "items", "aweme_list")):
+                    item = _tiktok_item(raw)
+                    iid = _tiktok_item_id(item)
+                    if iid:
+                        _store_tiktok_item(collected, iid, item)
+
+            stagnant = 0
+            for _ in range(rounds):
+                if risk_hit or len(collected) >= limit:
+                    break
+                before = len(collected)
+                try:
+                    await page.keyboard.press("ArrowDown")
+                except Exception:
+                    pass
+                await human_scroll(page, distance=1100, settle=False)
+                await human_wait(page, int(random.uniform(2600, 5000)))
+                failure = await _page_failure(page)
+                if failure:
+                    risk_hit = failure
+                    break
+                if len(collected) == before:
+                    stagnant += 1
+                    if stagnant >= 2:
+                        break
+                else:
+                    stagnant = 0
+
+            if risk_hit:
+                return list(collected.values())[:limit], risk_hit
+            return list(collected.values())[:limit], ("" if collected else "未拦截到 TikTok For You 推荐流")
+        finally:
+            try:
+                page.remove_listener("response", on_response)
+            except Exception:
+                pass
+
+    temp_headed = getattr(mgr, "temporary_headed_context", None)
+    if callable(temp_headed):
+        try:
+            try:
+                lease = temp_headed(identity, minimized=True)
+            except TypeError:
+                lease = temp_headed(identity)
+            async with lease as headed_ctx:
+                headed_page, reused_startup = await _acquire_minimized_headed_page(mgr, headed_ctx)
+                try:
+                    return await _run_on_page(headed_page)
+                finally:
+                    if not reused_startup:
+                        with suppress(Exception):
+                            await headed_page.close()
+        except Exception as exc:
+            error = f"TikTok 推荐流抓取异常: {exc!r}"
+            return list(collected.values())[:limit], error
+
+    page = await mgr.new_page(identity, block_media)
+    try:
+        return await _run_on_page(page)
+    except Exception as exc:
+        return list(collected.values())[:limit], f"TikTok 推荐流抓取异常: {exc!r}"
     finally:
         await _close_tiktok_page(mgr, identity, page)

@@ -24,6 +24,7 @@ from ..platforms.twitter.selectors import (
     ACCOUNT_SUSPENDED_URL_PARTS,
     AUTH_READY_SELECTORS,
     DM_PIN_PROMPT_SELECTORS,
+    LOGIN_PROMPT_SELECTORS,
     SUSPENDED_BANNER_SELECTORS,
     check_twitter_url_risk,
     detect_twitter_page_risk,
@@ -208,11 +209,16 @@ async def fetch_twitter_self_profile(
 
     page.on("response", on_response)
     try:
-        await page.goto(HOME_URL, wait_until="domcontentloaded", timeout=40000)
+        nav_resp = await page.goto(HOME_URL, wait_until="domcontentloaded", timeout=40000)
+        nav_status = int(getattr(nav_resp, "status", 0) or 0) if nav_resp is not None else 0
         await human_wait(page, 2200)
         risk_err = await detect_twitter_page_risk(page)
         if risk_err:
             return {}, risk_err
+        if nav_status == 401:
+            return {}, "logged_out:X 网页端返回未认证(HTTP 401)，请重新登录"
+        if nav_status >= 500:
+            return {}, f"network_error:X 网页端服务异常(HTTP {nav_status})"
 
         # 等待侧栏登录元素渲染
         authed_dom = False
@@ -226,9 +232,18 @@ async def fetch_twitter_self_profile(
                 continue
 
         if not authed_dom:
+            if nav_status in (403, 429):
+                return {}, f"X 网页端访问受限(HTTP {nav_status})"
             cookies = await page.context.cookies("https://x.com")
             if not any(c.get("name") == "auth_token" and c.get("value") for c in cookies):
                 return {}, "logged_out:X 浏览器会话缺少 auth_token，请重新登录"
+            for lsel in LOGIN_PROMPT_SELECTORS:
+                try:
+                    loc = page.locator(lsel).first
+                    if await loc.count() and await loc.is_visible():
+                        return {}, "logged_out:X 网页端显示未登录状态，请重新登录"
+                except Exception:
+                    continue
 
         handle, dom_name, dom_avatar = await _resolve_logged_in_handle(page)
         if handle:
@@ -257,6 +272,9 @@ async def fetch_twitter_self_profile(
                 "total_favorited": 0,
             }, ""
 
+        post_risk = await detect_twitter_page_risk(page)
+        if post_risk:
+            return {}, post_risk
         return {}, "未能从 X 网页端提取当前账号资料"
     except Exception as exc:
         return {}, f"browser:{type(exc).__name__}:{exc}"
@@ -996,6 +1014,116 @@ async def fetch_twitter_dm_history(
         return ordered[-max_msgs:], ""
     except Exception as exc:
         return list(msgs.values())[-max_msgs:], f"browser:{type(exc).__name__}:{exc}"
+    finally:
+        try:
+            page.remove_listener("response", on_response)
+        except Exception:
+            pass
+        finish = getattr(mgr, "finish_page", None)
+        if callable(finish):
+            try:
+                await finish(identity, page)
+            except Exception:
+                pass
+        else:
+            try:
+                if not page.is_closed():
+                    await page.close()
+            except Exception:
+                pass
+
+
+async def fetch_twitter_home_feed(
+    mgr: BrowserManager,
+    identity: Identity,
+    *,
+    max_results: int = 15,
+    max_scrolls: int = 3,
+    block_media: bool = False,
+) -> Tuple[List[dict], str]:
+    """在账号隔离浏览器中打开 X 首页 For You 标签并拦截 GraphQL HomeTimeline。
+
+    严格隔离浏览器执行（不走裸 HTTP），拟人滚动停留，命中风控/锁号 URL 立即熔断。
+    """
+    import random
+
+    limit = max(1, min(25, int(max_results or 15)))
+    rounds = max(1, min(4, int(max_scrolls or 3)))
+    collected: Dict[str, dict] = {}
+    risk_hit = ""
+    page = await mgr.new_page(identity, block_media=block_media)
+
+    async def on_response(resp):
+        nonlocal risk_hit
+        u = str(resp.url or "")
+        if "HomeTimeline" not in u and "HomeLatestTimeline" not in u:
+            return
+        if resp.status in (401,):
+            risk_hit = "logged_out:X (Twitter) 登录态失效"
+            return
+        if resp.status in (403, 429):
+            risk_hit = f"http_{resp.status}:X 首页推荐流触发限流/风控"
+            return
+        try:
+            payload = await resp.json()
+        except Exception:
+            return
+        tweets, _cursor = extract_graphql_tweets(payload)
+        for t in tweets:
+            tid = str(t.get("rest_id") or "").strip()
+            if tid and tid not in collected:
+                collected[tid] = t
+
+    page.on("response", on_response)
+    try:
+        await page.goto("https://x.com/home", wait_until="domcontentloaded", timeout=40000)
+        await human_wait(page, 2800)
+        risk_err = check_twitter_url_risk(page.url)
+        if risk_err:
+            return [], risk_err
+
+        # 确保处于 For You（为你推荐）标签页
+        try:
+            for sel in ('a[role="tab"]:has-text("For you")', 'a[role="tab"]:has-text("为你推荐")', '[role="tablist"] [role="tab"]'):
+                loc = page.locator(sel).first
+                if await loc.count() and await loc.is_visible():
+                    selected = await loc.get_attribute("aria-selected")
+                    if selected != "true":
+                        await DEFAULT_HUMAN_ENGINE.click_locator(loc, page=page, timeout=2500)
+                        await human_wait(page, 1800)
+                    break
+        except Exception:
+            pass
+
+        stagnant = 0
+        for _ in range(rounds):
+            if risk_hit or len(collected) >= limit:
+                break
+            before = len(collected)
+            await human_scroll(page, distance=1100, settle=False)
+            await human_wait(page, int(random.uniform(2600, 5000)))
+            risk_err = check_twitter_url_risk(page.url)
+            if risk_err:
+                risk_hit = risk_err
+                break
+            if len(collected) == before:
+                stagnant += 1
+                if stagnant >= 2:
+                    break
+            else:
+                stagnant = 0
+
+        if not collected and not risk_hit:
+            for r in await _extract_dom_tweets(page):
+                tid = str(r.get("rest_id") or "").strip()
+                if tid:
+                    collected.setdefault(tid, r)
+
+        if risk_hit:
+            return list(collected.values())[:limit], risk_hit
+        return list(collected.values())[:limit], ("" if collected else "未拦截到 X 首页 For You 推荐流")
+    except Exception as exc:
+        return list(collected.values())[:limit], f"打开 X 首页推荐流失败: {exc!r}"
     finally:
         try:
             page.remove_listener("response", on_response)

@@ -3,15 +3,26 @@
 let qrTimer = null;
 let preLoginBrowserBackend = "default";
 let preLoginBrowserCatalog = null;
+const ADSPOWER_REFERRAL_URL = "https://www.adspower.net/share/creatorhub";
 function browserChoiceParts(choice) {
-  const [backend, runtimeId = ""] = String(choice || "default").split("::", 2);
-  return { backend: backend || "default", runtimeId };
+  const parts = String(choice || "default").split("::");
+  const backend = parts[0] || "default";
+  if (backend === "adspower") {
+    return {
+      backend: "adspower",
+      runtimeId: "",
+      externalProfileId: parts[1] || "",
+      externalProfileName: parts.slice(2).join("::") || "",
+    };
+  }
+  return { backend, runtimeId: parts[1] || "", externalProfileId: "", externalProfileName: "" };
 }
-function browserChoiceOptions(catalog, { localOnly = false } = {}) {
+function browserChoiceOptions(catalog, { localOnly = false, includeAdspower = true } = {}) {
   const backends = catalog.backends || [];
   const defaultBackend = backends.find(item => item.name === catalog.default);
   const local = backends.find(item => item.name === "local");
   const fingerprint = backends.find(item => item.name === "fingerprint_chromium");
+  const adspower = backends.find(item => item.name === "adspower");
   const runtimes = catalog.runtimes || [];
   const options = [];
   if (!localOnly || catalog.default === "local") options.push({
@@ -33,6 +44,11 @@ function browserChoiceOptions(catalog, { localOnly = false } = {}) {
     value: "fingerprint_chromium",
     label: fingerprint.label + (fingerprint.available ? "" : ` · 不可用：${fingerprint.detail || "未配置"}`),
     disabled: !fingerprint.available,
+  });
+  if (!localOnly && includeAdspower && adspower) options.push({
+    value: "adspower",
+    label: "AdsPower（接管外部指纹环境）" + (adspower.available ? "" : ` · 不可用：${adspower.detail || "未配置"}`),
+    disabled: !adspower.available,
   });
   return options;
 }
@@ -682,6 +698,9 @@ function freshPreLoginFingerprint(browserBackend, platform = PLATFORM) {
     viewport_mode: "auto", location_mode: "auto",
     geolocation_permission: "allow", webrtc_mode: "conceal", extra_args: "",
     runtime_version: runtime.version || "",
+    compat_auto_disable_spoofing: Array.isArray(runtime.compat_auto_disable_spoofing)
+      ? runtime.compat_auto_disable_spoofing : [],
+    compat_note: runtime.compat_note || "",
   };
 }
 async function configurePreLoginFingerprint(browserBackend, platform = PLATFORM) {
@@ -693,11 +712,351 @@ async function configurePreLoginFingerprint(browserBackend, platform = PLATFORM)
   const draft = freshPreLoginFingerprint(browserBackend, platform);
   const account = {
     nickname: "新账号",
-    environment: { runtime_version: draft.runtime_version },
+    environment: {
+      runtime_version: draft.runtime_version,
+      compat_auto_disable_spoofing: draft.compat_auto_disable_spoofing,
+      compat_note: draft.compat_note,
+    },
   };
   const action = await uiFingerprintEditor(account, draft, { preLogin: true });
   if (!action) return null;
   return action.action === "auto" ? "" : action.data;
+}
+function adspowerShortId(profileId) {
+  const pid = String(profileId || "").trim();
+  if (pid.length <= 14) return pid;
+  return `${pid.slice(0, 8)}…${pid.slice(-4)}`;
+}
+function adspowerProfileDisplay(item) {
+  const pid = String(item?.profile_id || "").trim();
+  const rawName = String(item?.name || "").trim();
+  const seq = String(item?.serial_number || "").trim();
+  const remark = String(item?.remark || "").trim();
+  const groupName = String(item?.group_name || "").trim();
+  const ipCountry = String(item?.ip_country || "").trim();
+  const ip = String(item?.ip || "").trim();
+  const proxyLabel = String(item?.proxy_label || "").trim();
+  const isRawIdName = !rawName || rawName.toLowerCase() === pid.toLowerCase();
+  const title = !isRawIdName
+    ? rawName
+    : (remark ? remark : (seq ? `环境 #${seq}` : `环境 ${adspowerShortId(pid)}`));
+  const saveName = !isRawIdName
+    ? rawName
+    : (remark ? remark : (seq ? `环境 #${seq}` : adspowerShortId(pid)));
+  const subParts = [];
+  if (pid) subParts.push(`ID ${adspowerShortId(pid)}`);
+  if (groupName) subParts.push(groupName);
+  if (remark && remark !== title) subParts.push(remark);
+  if (proxyLabel) subParts.push(proxyLabel);
+  else if (ip) subParts.push(`IP ${ip}`);
+  else subParts.push("环境内托管网络");
+  return {
+    pid,
+    shortId: adspowerShortId(pid),
+    seq,
+    title,
+    saveName,
+    ipCountry,
+    groupName,
+    remark,
+    ip,
+    proxyLabel,
+    subText: subParts.join(" · "),
+    searchHay: [seq ? `#${seq}` : "", seq, rawName, title, pid, groupName, remark, ipCountry, ip, proxyLabel]
+      .filter(Boolean).join(" ").toLowerCase(),
+  };
+}
+function adspowerGeoLooksMainland(ipCountry) {
+  const txt = String(ipCountry || "").trim();
+  if (!txt) return null;
+  const first = txt.split(/[·/\s,-]+/).filter(Boolean)[0] || txt;
+  return isMainlandGeoClient(first, txt, txt);
+}
+function mountAdspowerPickerControl(container, {
+  platform = PLATFORM,
+  excludeAccountId = null,
+  initialProfileId = "",
+  initialProfileName = "",
+  onSummary = null,
+} = {}) {
+  const pf = platform || "douyin";
+  const domestic = isDomesticPlatform(pf);
+  const pfName = (typeof PF_NAME !== "undefined" && PF_NAME[pf]) ? PF_NAME[pf] : pf;
+  const excludeNum = excludeAccountId === null || excludeAccountId === undefined ? null : Number(excludeAccountId);
+  let profiles = [];
+  let loaded = false;
+  let loading = false;
+  let loadError = "";
+  let filter = "all";
+  let query = "";
+  let selectedId = String(initialProfileId || "").trim();
+  let selectedName = String(initialProfileName || "").trim();
+  let manualOpen = false;
+
+  container.innerHTML = `<div class="pxp-wrap adsp-wrap">
+    <div class="pxp-toolbar">
+      <div class="pxp-filters">
+        <button type="button" class="pxp-flt-btn active" data-adsp-flt="all" id="adsp-flt-all">全部</button>
+        <button type="button" class="pxp-flt-btn" data-adsp-flt="available" id="adsp-flt-avail">本平台可用</button>
+      </div>
+      <div class="adsp-tools-right">
+        <input id="adsp-search" class="pxp-search" type="search" placeholder="搜索 #序号、名称、地区、分组或 ID…" aria-label="搜索 AdsPower 环境" autocomplete="off">
+        <button type="button" class="ghost sm adsp-refresh-btn" id="adsp-refresh" title="重新从 AdsPower Local API 读取环境列表">${ic("i-refresh")}刷新</button>
+      </div>
+    </div>
+    <div id="adsp-list" class="pxp-list adsp-list" role="listbox" aria-label="AdsPower 环境列表"></div>
+    <div id="adsp-warn" hidden></div>
+    <div class="adsp-manual-bar">
+      <button type="button" class="ghost sm adsp-manual-toggle" id="adsp-manual-toggle" aria-expanded="false">手动填写环境 ID</button>
+      <span class="mut adsp-tip">需使用 SunBrowser（Chrome 内核）；网络代理、WebRTC 与硬件指纹由所选 AdsPower 环境全权托管</span>
+    </div>
+    <div id="adsp-manual-panel" class="pxp-card adsp-manual-panel" hidden>
+      <div class="form-grid cols-2">
+        <div class="form-field">
+          <label for="adsp-manual-id">环境 ID（user_id）</label>
+          <input id="adsp-manual-id" value="${esc(selectedId)}" placeholder="粘贴 AdsPower 环境 ID，如 k1ih6t35" autocomplete="off">
+        </div>
+        <div class="form-field">
+          <label for="adsp-manual-name">环境备注名（可选）</label>
+          <input id="adsp-manual-name" value="${esc(selectedName)}" placeholder="便于账号列表展示，如 环境 #56" autocomplete="off">
+        </div>
+      </div>
+    </div>
+  </div>`;
+
+  const fltAllBtn = container.querySelector("#adsp-flt-all");
+  const fltAvailBtn = container.querySelector("#adsp-flt-avail");
+  const searchInp = container.querySelector("#adsp-search");
+  const refreshBtn = container.querySelector("#adsp-refresh");
+  const listEl = container.querySelector("#adsp-list");
+  const warnEl = container.querySelector("#adsp-warn");
+  const manualToggle = container.querySelector("#adsp-manual-toggle");
+  const manualPanel = container.querySelector("#adsp-manual-panel");
+  const manualIdInp = container.querySelector("#adsp-manual-id");
+  const manualNameInp = container.querySelector("#adsp-manual-name");
+
+  const boundStateFor = item => {
+    const allBound = Array.isArray(item.bound_accounts) ? item.bound_accounts : [];
+    const boundSelf = excludeNum !== null
+      ? allBound.find(b => b.platform === pf && Number(b.id) === excludeNum) || null
+      : null;
+    const boundSameOther = allBound.find(
+      b => b.platform === pf && (excludeNum === null || Number(b.id) !== excludeNum)
+    ) || null;
+    const boundOtherPf = allBound.filter(b => b.platform !== pf);
+    return { boundSelf, boundSameOther, boundOtherPf };
+  };
+
+  const syncManualVisibility = () => {
+    if (manualPanel) manualPanel.hidden = !manualOpen;
+    if (manualToggle) {
+      manualToggle.setAttribute("aria-expanded", manualOpen ? "true" : "false");
+      manualToggle.textContent = manualOpen ? "收起手动填写" : "手动填写环境 ID";
+    }
+  };
+
+  const emitSummary = () => {
+    if (typeof onSummary !== "function") return;
+    if (!selectedId) {
+      onSummary("请从上方列表选择一个 AdsPower 环境（或点击「手动填写环境 ID」）");
+      return;
+    }
+    const found = profiles.find(p => p.profile_id === selectedId);
+    if (found) {
+      const m = adspowerProfileDisplay(found);
+      const seqPrefix = m.seq && !m.title.includes(`#${m.seq}`) ? `#${m.seq} ` : "";
+      onSummary(`已选 AdsPower 环境：${seqPrefix}${m.title}${m.ipCountry ? ` · ${m.ipCountry}` : ""}`);
+    } else {
+      onSummary(`已填写 AdsPower 环境 ID：${adspowerShortId(selectedId)}`);
+    }
+  };
+
+  const render = () => {
+    const decorated = profiles.map((item, idx) => ({
+      item,
+      idx,
+      meta: adspowerProfileDisplay(item),
+      bound: boundStateFor(item),
+    }));
+    const availableCount = decorated.filter(x => !x.bound.boundSameOther).length;
+    if (fltAllBtn) fltAllBtn.textContent = loaded ? `全部 (${decorated.length})` : "全部";
+    if (fltAvailBtn) fltAvailBtn.textContent = loaded ? `本平台可用 (${availableCount})` : "本平台可用";
+    container.querySelectorAll("[data-adsp-flt]").forEach(btn => {
+      btn.classList.toggle("active", btn.dataset.adspFlt === filter);
+    });
+    if (refreshBtn) refreshBtn.disabled = loading;
+
+    if (loading && !loaded) {
+      listEl.innerHTML = `<div class="pxp-empty"><span>正在连接 AdsPower Local API 读取环境列表…</span></div>`;
+    } else if (loadError) {
+      listEl.innerHTML = `<div class="pxp-empty">
+        <span>无法读取 AdsPower 环境：${esc(loadError)}</span>
+        <span class="mut" style="font-size:11px">请确认 AdsPower 已启动并开启 API，在「账号矩阵 → AdsPower」核对接口地址与 API Key，或前往 <a class="adsp-inline-link" href="${ADSPOWER_REFERRAL_URL}" target="_blank" rel="noopener noreferrer">获取 AdsPower ${ic("i-external")}</a>。</span>
+        <button type="button" class="ghost sm" id="adsp-retry-btn">${ic("i-refresh")}重新连接</button>
+      </div>`;
+      const retryBtn = listEl.querySelector("#adsp-retry-btn");
+      if (retryBtn) retryBtn.onclick = () => fetchProfiles(true);
+    } else if (!decorated.length) {
+      listEl.innerHTML = `<div class="pxp-empty">
+        <span>未读取到 AdsPower 环境</span>
+        <span class="mut" style="font-size:11px">请先在 AdsPower 客户端创建 SunBrowser（Chrome 内核）环境后点击刷新，或前往 <a class="adsp-inline-link" href="${ADSPOWER_REFERRAL_URL}" target="_blank" rel="noopener noreferrer">AdsPower 官网 ${ic("i-external")}</a>。</span>
+      </div>`;
+    } else {
+      const q = query.trim().toLowerCase();
+      const sorted = decorated
+        .filter(({ meta, bound }) => {
+          if (filter === "available" && bound.boundSameOther) return false;
+          if (q && !meta.searchHay.includes(q)) return false;
+          return true;
+        })
+        .sort((a, b) => {
+          const rank = x => (x.bound.boundSelf ? 0 : (x.bound.boundSameOther ? 2 : 1));
+          return rank(a) - rank(b) || a.idx - b.idx;
+        });
+
+      if (!sorted.length) {
+        listEl.innerHTML = `<div class="pxp-empty">
+          <span>没有匹配「${esc(query.trim() || "本平台可用")}」的 AdsPower 环境</span>
+          <button type="button" class="ghost sm" id="adsp-reset-flt">显示全部环境 (${decorated.length})</button>
+        </div>`;
+        const rst = listEl.querySelector("#adsp-reset-flt");
+        if (rst) rst.onclick = () => { filter = "all"; query = ""; if (searchInp) searchInp.value = ""; render(); };
+      } else {
+        listEl.innerHTML = sorted.map(({ meta, bound }) => {
+          const isSel = meta.pid === selectedId && !bound.boundSameOther;
+          const isDis = Boolean(bound.boundSameOther);
+          const curBadge = bound.boundSelf ? `<span class="pill downloading bare">当前绑定</span>` : "";
+          const sameBadge = bound.boundSameOther
+            ? `<span class="pill bare" title="同平台已绑定账号：${esc(bound.boundSameOther.nickname)}">已绑 · ${esc(bound.boundSameOther.nickname)}</span>`
+            : "";
+          const otherBadge = bound.boundOtherPf.length
+            ? `<span class="pill bare" title="已绑定其他平台：${esc(bound.boundOtherPf.map(b => `${(typeof PF_NAME !== "undefined" && PF_NAME[b.platform]) || b.platform}·${b.nickname}`).join("、"))}">跨平台(${bound.boundOtherPf.length})</span>`
+            : "";
+          const availBadge = !isDis ? `<span class="pill active bare">可用</span>` : "";
+          const showSeq = meta.seq && !meta.title.includes(`#${meta.seq}`);
+          const cls = ["pxp-item", "adsp-item", isSel ? "selected" : "", isDis ? "disabled-node adsp-disabled" : ""]
+            .filter(Boolean).join(" ");
+          return `<div class="${cls}" data-adsp-id="${esc(meta.pid)}" role="option" tabindex="${isDis ? "-1" : "0"}" aria-selected="${isSel ? "true" : "false"}" aria-disabled="${isDis ? "true" : "false"}">
+            <div class="pxp-main">
+              <span class="pxp-radio" aria-hidden="true"></span>
+              <div class="pxp-copy">
+                <div class="pxp-title-line">
+                  ${showSeq ? `<span class="pxp-proto adsp-seq">#${esc(meta.seq)}</span>` : ""}
+                  <span class="pxp-name" title="${esc(meta.title)}">${esc(meta.title)}</span>
+                  ${meta.ipCountry ? `<span class="pxp-geo" title="${esc(meta.ipCountry)}">${esc(meta.ipCountry)}</span>` : ""}
+                </div>
+                <div class="pxp-sub-line" title="${esc(meta.pid)} · ${esc(meta.subText)}">${esc(meta.subText)}</div>
+              </div>
+            </div>
+            <div class="pxp-badges">${curBadge}${sameBadge}${otherBadge}${availBadge}</div>
+          </div>`;
+        }).join("");
+
+        listEl.querySelectorAll("[data-adsp-id]").forEach(row => {
+          if (row.getAttribute("aria-disabled") === "true") return;
+          const pick = () => {
+            const pid = row.dataset.adspId || "";
+            const found = profiles.find(p => p.profile_id === pid);
+            const m = found ? adspowerProfileDisplay(found) : null;
+            selectedId = pid;
+            selectedName = m ? m.saveName : "";
+            if (manualIdInp) manualIdInp.value = selectedId;
+            if (manualNameInp) manualNameInp.value = selectedName;
+            render();
+          };
+          row.addEventListener("click", pick);
+          row.addEventListener("keydown", ev => {
+            if (ev.key === " " || ev.key === "Enter") { ev.preventDefault(); ev.stopPropagation(); pick(); }
+          });
+        });
+      }
+    }
+
+    if (warnEl) {
+      const picked = profiles.find(p => p.profile_id === selectedId);
+      const geo = picked ? String(picked.ip_country || "").trim() : "";
+      const isMainland = adspowerGeoLooksMainland(geo);
+      let warnMsg = "";
+      if (geo && domestic && isMainland === false) {
+        warnMsg = `提示：该环境上次记录出口地区为「${geo}」，国内平台（${pfName}）使用境外出口可能触发异地风控或验证码，请确认是否符合运营预期（不拦截启动）。`;
+      } else if (geo && !domestic && isMainland === true) {
+        warnMsg = `提示：该环境上次记录出口地区为「${geo}」，海外平台（${pfName}）使用大陆出口可能无法直连，请确认环境内代理设置（不拦截启动）。`;
+      }
+      warnEl.hidden = !warnMsg;
+      warnEl.innerHTML = warnMsg
+        ? `<div class="pxp-inline-warn">${ic("i-alert")}<span>${esc(warnMsg)}</span></div>`
+        : "";
+    }
+    syncManualVisibility();
+    emitSummary();
+  };
+
+  const fetchProfiles = async (force = false) => {
+    if (loading || (loaded && !force)) return;
+    loading = true;
+    loadError = "";
+    render();
+    try {
+      const res = await api("/api/external-browsers/adspower/profiles?page=1&page_size=100");
+      profiles = res.profiles || [];
+      loaded = true;
+      loadError = "";
+      if (selectedId && !profiles.some(p => p.profile_id === selectedId)) {
+        manualOpen = true;
+      }
+    } catch (err) {
+      loadError = err.message || "连接失败";
+      manualOpen = true;
+    } finally {
+      loading = false;
+      render();
+    }
+  };
+
+  container.querySelectorAll("[data-adsp-flt]").forEach(btn => {
+    btn.addEventListener("click", () => { filter = btn.dataset.adspFlt; render(); });
+  });
+  if (searchInp) {
+    searchInp.addEventListener("input", () => { query = searchInp.value; render(); });
+    searchInp.addEventListener("keydown", ev => { if (ev.key === "Enter") ev.preventDefault(); });
+  }
+  if (refreshBtn) refreshBtn.addEventListener("click", () => fetchProfiles(true));
+  if (manualToggle) {
+    manualToggle.addEventListener("click", () => {
+      manualOpen = !manualOpen;
+      syncManualVisibility();
+      if (manualOpen) requestAnimationFrame(() => manualIdInp?.focus());
+    });
+  }
+  if (manualIdInp) {
+    manualIdInp.addEventListener("input", () => {
+      selectedId = manualIdInp.value.trim();
+      const found = profiles.find(p => p.profile_id === selectedId);
+      if (found && manualNameInp && !manualNameInp.value.trim()) {
+        selectedName = adspowerProfileDisplay(found).saveName;
+      }
+      render();
+    });
+  }
+  if (manualNameInp) {
+    manualNameInp.addEventListener("input", () => {
+      selectedName = manualNameInp.value.trim();
+    });
+  }
+
+  render();
+  return {
+    ensureLoaded: () => fetchProfiles(false),
+    refresh: () => fetchProfiles(true),
+    getValue() {
+      const pid = String((manualIdInp ? manualIdInp.value : selectedId) || "").trim();
+      const found = profiles.find(p => p.profile_id === pid);
+      const customName = String((manualNameInp ? manualNameInp.value : selectedName) || "").trim();
+      const resolvedName = customName || (found ? adspowerProfileDisplay(found).saveName : "");
+      return { profileId: pid, profileName: resolvedName };
+    },
+    emitSummary,
+  };
 }
 // 扫码前一体化环境与代理配置：将「选浏览器内核 + 指纹模式 + 选代理」合并为单步弹窗
 async function preparePreLoginEnvironment({ platform = PLATFORM } = {}) {
@@ -716,8 +1075,10 @@ async function preparePreLoginEnvironment({ platform = PLATFORM } = {}) {
     toast("读取登录环境失败：" + e.message, "err");
     return null;
   }
-  const backendOpts = browserChoiceOptions(catalog, { localOnly: false });
-  const initialBackend = isXhs && preLoginBrowserBackend === "default" ? "local" : preLoginBrowserBackend;
+  const backendOpts = browserChoiceOptions(catalog, { localOnly: false, includeAdspower: true });
+  const initialRaw = browserChoiceParts(preLoginBrowserBackend).backend === "adspower"
+    ? "adspower" : preLoginBrowserBackend;
+  const initialBackend = initialRaw;
   const effectiveFor = val => {
     const parts = browserChoiceParts(val);
     return parts.backend === "default" ? catalog.default : parts.backend;
@@ -738,8 +1099,9 @@ async function preparePreLoginEnvironment({ platform = PLATFORM } = {}) {
           ${backendOpts.map(o => `<option value="${esc(o.value)}"${o.value === initialBackend ? " selected" : ""}${o.disabled ? " disabled" : ""}>${esc(o.label)}</option>`).join("")}
         </select>
         <p class="prelogin-env-hint">${isXhs
-          ? "单号推荐使用系统 Chrome/CDP 原生环境；同机运营多个小红书号可选 Fingerprint Chromium 隔离底层硬件指纹。"
+          ? "单号推荐使用系统 Chrome/CDP 原生环境；同机多小红书号推荐 Fingerprint Chromium 或直接接管 AdsPower 独立环境。"
           : "扫码、Cookie 落地与后续任务共用同一独立 Profile，确保登录态与环境一致。"}</p>
+        <p class="prelogin-env-hint" id="pl-compat-note" hidden style="color:var(--warn,#d97706)"></p>
         <div class="prelogin-fp-row" id="pl-fp-row" hidden>
           <div>
             <b>硬件与环境指纹</b>
@@ -751,7 +1113,14 @@ async function preparePreLoginEnvironment({ platform = PLATFORM } = {}) {
           </div>
         </div>
       </div>
-      <div class="prelogin-section" style="margin-bottom:0">
+      <div class="prelogin-section" id="pl-adspower-section" hidden style="margin-bottom:0">
+        <div class="prelogin-sec-head">
+          <span class="prelogin-sec-title">${ic("i-monitor")}<span>选择 AdsPower 环境</span></span>
+          <a class="adsp-inline-link" style="font-size:11px" href="${ADSPOWER_REFERRAL_URL}" target="_blank" rel="noopener noreferrer">获取 AdsPower ${ic("i-external")}</a>
+        </div>
+        <div id="pl-adspower-mount"></div>
+      </div>
+      <div class="prelogin-section" id="pl-proxy-section" style="margin-bottom:0">
         <div class="prelogin-sec-head">
           <span class="prelogin-sec-title">${ic("i-globe")}<span>本次登录使用的代理</span></span>
           <span class="mut" style="font-size:11px">建议一号一独立代理防关联</span>
@@ -762,12 +1131,52 @@ async function preparePreLoginEnvironment({ platform = PLATFORM } = {}) {
     const backendSel = $("pl-backend");
     enhanceSelect(backendSel);
     const fpRow = $("pl-fp-row");
+    const compatNoteEl = $("pl-compat-note");
+    const adsSection = $("pl-adspower-section");
+    const proxySection = $("pl-proxy-section");
+
+    const adsPicker = mountAdspowerPickerControl($("pl-adspower-mount"), {
+      platform: pf,
+      onSummary: text => {
+        if (!_uiBusy && $("ui-feedback") && effectiveFor(backendSel.value) === "adspower") {
+          uiEditorNotice(text, false);
+        }
+      },
+    });
+
+    const selectedRuntimeFor = val => {
+      const parts = browserChoiceParts(val);
+      const runtimes = (catalog || {}).runtimes || [];
+      if (effectiveFor(val) !== "fingerprint_chromium") return null;
+      return runtimes.find(item => item.runtime_id === parts.runtimeId)
+        || runtimes.find(item => item.is_default) || null;
+    };
     const syncOkLabel = () => {
-      const isFp = effectiveFor(backendSel.value) === "fingerprint_chromium";
+      const eff = effectiveFor(backendSel.value);
+      const isFp = eff === "fingerprint_chromium";
+      const isAds = eff === "adspower";
       if (fpRow) fpRow.hidden = !isFp;
+      if (adsSection) adsSection.hidden = !isAds;
+      if (proxySection) proxySection.hidden = isAds;
+      if (isAds) adsPicker.ensureLoaded();
+      if (compatNoteEl) {
+        const rt = selectedRuntimeFor(backendSel.value);
+        const note = rt && rt.compat_note ? String(rt.compat_note) : "";
+        compatNoteEl.textContent = note;
+        compatNoteEl.hidden = !note;
+      }
+      if (!_uiBusy && $("ui-feedback")) {
+        if (isAds) {
+          adsPicker.emitSummary();
+        } else if (latestSummary) {
+          uiEditorNotice(latestSummary, false);
+        }
+      }
       const okBtn = $("ui-ok");
       if (okBtn && !_uiBusy) {
-        const nextTxt = (isFp && fpMode === "custom") ? "下一步：配置指纹" : "开始扫码登录";
+        const nextTxt = (isFp && fpMode === "custom")
+          ? "下一步：配置指纹"
+          : (isAds ? "启动 AdsPower 并登录" : "开始扫码登录");
         okBtn.innerHTML = `<svg aria-hidden="true"><use href="#${(isFp && fpMode === "custom") ? "i-fingerprint" : "i-qr"}"/></svg>${esc(nextTxt)}`;
       }
     };
@@ -788,15 +1197,29 @@ async function preparePreLoginEnvironment({ platform = PLATFORM } = {}) {
       isAccountEdit: false,
       onSummary: text => {
         latestSummary = text;
-        if (!_uiBusy && $("ui-feedback")) uiEditorNotice(text, false);
+        if (!_uiBusy && $("ui-feedback") && effectiveFor(backendSel.value) !== "adspower") {
+          uiEditorNotice(text, false);
+        }
       },
     });
 
-    _uiGetVal = () => ({
-      browserBackend: backendSel.value,
-      fpMode: effectiveFor(backendSel.value) === "fingerprint_chromium" ? fpMode : "off",
-      choice: picker.getValue(),
-    });
+    _uiGetVal = () => {
+      const eff = effectiveFor(backendSel.value);
+      let resolvedBackend = backendSel.value;
+      let adsId = "";
+      if (eff === "adspower") {
+        const picked = adsPicker.getValue();
+        adsId = picked.profileId;
+        resolvedBackend = `adspower::${picked.profileId}::${picked.profileName}`;
+      }
+      return {
+        browserBackend: resolvedBackend,
+        isAdsPower: eff === "adspower",
+        adsId,
+        fpMode: eff === "fingerprint_chromium" ? fpMode : "off",
+        choice: eff === "adspower" ? { proxy: "", mode: "direct" } : picker.getValue(),
+      };
+    };
     _uiOpen(
       `配置扫码登录环境 · ${pfName}`,
       domestic
@@ -809,6 +1232,12 @@ async function preparePreLoginEnvironment({ platform = PLATFORM } = {}) {
         busyText: "准备中",
         noticeText: latestSummary,
         submit: async payload => {
+          if (payload.isAdsPower) {
+            if (!payload.adsId) {
+              throw new Error("请先选择一个 AdsPower 环境或手动输入环境 ID");
+            }
+            return;
+          }
           await picker.validateAndCommitCustom(payload.choice);
         },
       },
@@ -817,8 +1246,8 @@ async function preparePreLoginEnvironment({ platform = PLATFORM } = {}) {
   });
 
   if (!result) return null;
-  preLoginBrowserBackend = result.browserBackend;
-  notifyProxyChoiceRisk(result.choice, pf);
+  preLoginBrowserBackend = result.isAdsPower ? "adspower" : result.browserBackend;
+  if (!result.isAdsPower) notifyProxyChoiceRisk(result.choice, pf);
   let fingerprint = "";
   if (result.fpMode === "custom") {
     fingerprint = await configurePreLoginFingerprint(result.browserBackend, pf);
@@ -832,9 +1261,14 @@ async function preparePreLoginEnvironment({ platform = PLATFORM } = {}) {
 }
 function loginStartUrl(path, proxy, browserBackend) {
   const choice = browserChoiceParts(browserBackend);
-  return path + "?proxy=" + encodeURIComponent(proxy)
+  let url = path + "?proxy=" + encodeURIComponent(choice.backend === "adspower" ? "" : proxy)
     + "&browser_backend=" + encodeURIComponent(choice.backend)
     + "&browser_runtime_id=" + encodeURIComponent(choice.runtimeId);
+  if (choice.backend === "adspower" && choice.externalProfileId) {
+    url += "&external_profile_id=" + encodeURIComponent(choice.externalProfileId)
+      + "&external_profile_name=" + encodeURIComponent(choice.externalProfileName || "");
+  }
+  return url;
 }
 function loginStartOptions(fingerprint) {
   if (!fingerprint || typeof fingerprint !== "object") return { method: "POST" };
@@ -861,7 +1295,9 @@ function loginEnvironmentText(env) {
   if (!env || !env.backend_label) return "";
   let text = env.backend_label;
   if (env.runtime_version && !text.includes(env.runtime_version)) text += " · " + env.runtime_version;
-  text += env.has_proxy ? " · 账号代理" : " · 本机直连";
+  text += env.browser === "adspower"
+    ? " · 环境独立代理/指纹"
+    : (env.has_proxy ? " · 账号代理" : " · 本机直连");
   if (env.fallback_reason) text += "（" + env.fallback_reason + "）";
   return text;
 }
@@ -875,7 +1311,10 @@ function pollLogin(tid) {
       const envText = loginEnvironmentText(res.environment);
       const pxWarn = res.warning || res.environment?.proxy_warning || "";
       const warnHtml = pxWarn ? `<div style="margin-top:6px;color:var(--warn);font-size:12px">⚠️ ${esc(pxWarn)}</div>` : "";
-      if (["opening", "waiting"].includes(res.status) && envText) {
+      if (res.status === "opening") {
+        const label = envText ? ` · <b>${esc(envText)}</b>` : "";
+        $("qrstatus").innerHTML = `${ic("i-refresh")} 正在启动浏览器窗口${label}<br>${esc(res.hint || "正在拉起独立窗口，请稍候…")}${warnHtml}`;
+      } else if (res.status === "waiting" && envText) {
         $("qrstatus").innerHTML = `${ic("i-eye")} 浏览器已打开 · <b>${esc(envText)}</b><br>请在可见窗口完成登录。${warnHtml}`;
       }
       if (res.status === "verification") {
@@ -942,8 +1381,10 @@ async function startXhsLogin() {
     if (res.reused) {
       $("qrstatus").innerHTML = `${ic("i-eye")} <b>已有小红书扫码窗口</b>，已尝试切换到前台，请直接在该窗口继续。`;
       toast("已有扫码窗口，已切换到前台", "info");
+    } else if (browserChoiceParts(browserBackend).backend === "adspower") {
+      $("qrstatus").innerHTML = `${ic("i-refresh")} <b>正在调用 AdsPower 启动环境窗口…</b><br>首次启动新内核或代理测速可能需要 10~90 秒，窗口拉起后会自动打开小红书页面。`;
     } else {
-      $("qrstatus").innerHTML = `${ic("i-eye")} <b>小红书官网首页已用系统 Chrome 打开</b>，请在窗口中点击「登录」并使用小红书 App 扫码。<br>如出现平台安全验证，自动任务会暂停，请只在当前窗口按提示完成。<br>主站登录成功后会保存读取登录态并自动关闭窗口。<br>如需发布，请随后单独点击「创作者登录」。`;
+      $("qrstatus").innerHTML = `${ic("i-refresh")} <b>正在启动小红书登录窗口…</b><br>窗口弹出后请在页面中点击「登录」并使用小红书 App 扫码。`;
     }
     pollLogin(res.task_id);
   } catch (e) { $("qrstatus").textContent = "启动失败: " + e.message; toast("小红书登录启动失败:" + e.message, "err"); }

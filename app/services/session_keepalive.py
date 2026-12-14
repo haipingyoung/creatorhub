@@ -91,6 +91,13 @@ REDNOTE_CREATOR_CORE_COOKIES: tuple[str, ...] = (
     "a1",
 )
 
+KUAISHOU_CREATOR_CORE_COOKIES: tuple[str, ...] = (
+    "kuaishou.web.cp.api_st",
+    "kuaishou.web.cp.api_ph",
+    "passToken",
+    "userId",
+)
+
 _COOKIE_FIELDS = ("name", "value", "domain", "path", "expires", "httpOnly", "secure", "sameSite")
 _DUAL_SYNC_CREATOR_PLATFORMS = {"kuaishou", "shipinhao", "bilibili", "instagram", "twitter", "facebook", "youtube"}
 
@@ -209,6 +216,8 @@ def _protected_cookie_names(platform: str, scope: str = "read") -> set[str]:
         names.update(XHS_CREATOR_CORE_COOKIES)
     elif pf == "rednote":
         names.update(REDNOTE_CREATOR_CORE_COOKIES)
+    elif pf == "kuaishou":
+        names.update(KUAISHOU_CREATOR_CORE_COOKIES)
     return names
 
 
@@ -269,6 +278,7 @@ def has_required_auth_cookies(
         if scope == "creator":
             return bool(
                 active_map.get("kuaishou.web.cp.api_st")
+                or active_map.get("kuaishou.web.cp.api_ph")
                 or has_web_auth
                 or active_map.get("passToken")
             )
@@ -832,6 +842,8 @@ def inspect_session_expiry(
         core_names = set(XHS_CREATOR_CORE_COOKIES)
     elif pf == "rednote" and not storage_state and creator_storage_state:
         core_names = set(REDNOTE_CREATOR_CORE_COOKIES)
+    elif pf == "kuaishou" and not storage_state and creator_storage_state:
+        core_names = set(KUAISHOU_CREATOR_CORE_COOKIES)
 
     cookies_to_inspect = state["cookies"]
     if pf == "kuaishou":
@@ -913,6 +925,7 @@ def persist_refreshed_session(
     platform: str,
     new_state: dict[str, Any] | str,
     *,
+    expected_revision: int | None = None,
     expected_state: str = "",
     expected_creator_state: str = "",
     scope: str = "read",
@@ -937,8 +950,10 @@ def persist_refreshed_session(
         account = session.get(DouyinAccount, account_id)
         if account is None or str(account.platform or "").lower() != pf:
             return False
+        if expected_revision is not None and account.login_revision != expected_revision:
+            return False
 
-        if scope == "creator" and pf in {"xhs", "rednote"}:
+        if scope == "creator" and pf in {"xhs", "rednote", "kuaishou"}:
             if expected_creator_state and account.creator_storage_state != expected_creator_state:
                 log.debug("账号 %s(%s) 创作者登录态已被人工更新，跳过后台覆盖", account_id, pf)
                 return False

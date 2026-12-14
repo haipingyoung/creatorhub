@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 import json
 import re
 
@@ -18,6 +18,7 @@ from app.platforms.rednote import build_rednote_note_url
 from app.risk import RiskController
 from app.services import metadata as metadata_service
 from app.services import thumb_cache
+from app.services.task_rules import TASK_PLATFORMS, collection_keywords as _collection_keywords
 
 
 # ─────────── 十一平台关键词采集 ───────────
@@ -48,7 +49,7 @@ def _validated_collection_input(body: KeywordCollectionIn) \
         -> tuple[str, list[str], str, str, dict]:
     """校验创建/编辑共用的关键词采集配置并返回规范化值。"""
     platform = body.platform.strip().lower()
-    if platform not in {"douyin", "xhs", "rednote", "kuaishou", "shipinhao", "tiktok", "bilibili", "instagram", "twitter", "facebook", "youtube"}:
+    if platform not in TASK_PLATFORMS:
         raise HTTPException(400, "关键词采集仅支持抖音、小红书、海外小红书、快手、视频号、TikTok、哔哩哔哩、Instagram、Twitter、Facebook 或 YouTube")
     source_type = body.source_type.strip().lower() or "keyword"
     if source_type != "keyword":
@@ -125,22 +126,68 @@ async def _resolve_channels_creator_target(raw_input: str):
     return res
 
 
-def _collection_keywords(values: list[str]) -> list[str]:
-    out: list[str] = []
-    seen: set[str] = set()
-    for raw in values:
-        # API 调用者也可把多行或逗号分隔内容放进一个数组项。
-        expanded = str(raw or "").replace("，", ",").replace("\r", "\n")
-        for line in expanded.replace("\n", ",").split(","):
-            value = line.strip()
-            key = value.casefold()
-            if value and key not in seen:
-                seen.add(key)
-                out.append(value)
-    return out
+def _collection_verification_keyword(
+    job: KeywordCollectionJob,
+    keywords: list[str],
+) -> str:
+    """Resolve the keyword that triggered verification so the verify page lands on it."""
+    current = str(job.current_keyword or "").strip()
+    if current:
+        return current
+    for raw_line in reversed(str(job.error or "").splitlines()):
+        line = " ".join(raw_line.split()).strip()
+        if not line:
+            continue
+        if ":" in line:
+            head = line.split(":", 1)[0].strip()
+        elif "：" in line:
+            head = line.split("：", 1)[0].strip()
+        else:
+            head = ""
+        if head and "/" in head:
+            head = head.split("/", 1)[0].strip()
+        if head and head in keywords:
+            return head
+    return str(keywords[0]).strip() if keywords else ""
 
 
-def _collection_error_for_display(value: str) -> str:
+def _collection_verify_url(
+    job: KeywordCollectionJob,
+    keywords: list[str] | None = None,
+) -> str:
+    """Build the platform search URL used for manual verification."""
+    if str(job.source_type or "keyword").strip().lower() != "keyword":
+        return ""
+    if keywords is None:
+        try:
+            keywords = json.loads(job.keywords or "[]")
+        except (TypeError, ValueError, json.JSONDecodeError):
+            keywords = []
+    kw = _collection_verification_keyword(job, keywords)
+    if not kw:
+        return ""
+    encoded = quote(kw, safe="")
+    platform = str(job.platform or "").strip().lower()
+    templates = {
+        "douyin": f"https://www.douyin.com/search/{encoded}",
+        "xhs": f"https://www.xiaohongshu.com/search_result?keyword={encoded}",
+        "rednote": f"https://www.rednote.com/zh/search_result?keyword={encoded}",
+        "kuaishou": f"https://www.kuaishou.com/search/video?searchKey={encoded}",
+        "tiktok": f"https://www.tiktok.com/search/video?q={encoded}",
+        "bilibili": f"https://search.bilibili.com/video?keyword={encoded}",
+        "twitter": f"https://x.com/search?q={encoded}&src=typed_query",
+        "facebook": f"https://www.facebook.com/search/top?q={encoded}",
+        "youtube": f"https://www.youtube.com/results?search_query={encoded}",
+    }
+    return templates.get(platform, "")
+
+
+def _collection_error_for_display(
+    value: str,
+    *,
+    manual_review_required: bool = False,
+    has_account: bool = True,
+) -> str:
     """把采集异常压缩成适合页面展示的短文案，原始值仍保留供诊断/导出。"""
     output = []
     for raw_line in str(value or "").splitlines():
@@ -162,7 +209,12 @@ def _collection_error_for_display(value: str) -> str:
                 else first_part
             )
             prefix = f"{keyword}：" if keyword else ""
-            line = f"{prefix}触发平台安全验证/搜索风控，请点「打开验证页」完成后点「解除风控继续」（建议适当降低深度页）"
+            if manual_review_required and has_account:
+                line = f"{prefix}触发平台安全验证/搜索风控，请点「打开验证页」完成验证后点「解除风控继续」（建议适当降低深度页）"
+            elif has_account:
+                line = f"{prefix}触发平台安全验证/搜索风控，请点「打开验证页」完成验证后点「续跑」（建议适当降低深度页）"
+            else:
+                line = f"{prefix}触发平台安全验证/搜索风控，请完成验证或更换网络后再点「续跑」（建议适当降低深度页）"
         elif len(line) > 220:
             line = line[:219].rstrip() + "…"
         output.append(line)
@@ -195,6 +247,30 @@ def _collection_job_dict(job: KeywordCollectionJob) -> dict:
                        * 100 / total_keywords))
     else:
         progress_percent = 0
+    manual_review_required = bool(
+        job.status == "pending"
+        and (
+            job.blocked_signal == "manual_review_required"
+            or "风控中心" in str(job.current_step or "")
+            or (
+                job.blocked_reason
+                and RiskController._needs_manual_review(
+                    job.blocked_reason, job.blocked_signal or ""
+                )
+            )
+        )
+    )
+    verification_required = bool(
+        manual_review_required
+        or (
+            job.status in {"pending", "partial", "failed"}
+            and bool(job.error or job.blocked_reason)
+            and RiskController._needs_manual_review(
+                job.error or job.blocked_reason or "",
+                job.blocked_signal or "",
+            )
+        )
+    )
     return {
         "id": job.id, "platform": job.platform, "account_id": job.account_id,
         "source_type": source_type, "source_ref": job.source_ref,
@@ -224,22 +300,17 @@ def _collection_job_dict(job: KeywordCollectionJob) -> dict:
         "progress_percent": progress_percent,
         "content_count": job.content_count, "comment_count": job.comment_count,
         "planned_content_count": planned, "error_count": job.error_count,
-        "error": _collection_error_for_display(job.error),
-        "error_detail": job.error,
-        "blocked_signal": job.blocked_signal or "",
-        "manual_review_required": bool(
-            job.status == "pending"
-            and (
-                job.blocked_signal == "manual_review_required"
-                or "风控中心" in str(job.current_step or "")
-                or (
-                    job.blocked_reason
-                    and RiskController._needs_manual_review(
-                        job.blocked_reason, job.blocked_signal or ""
-                    )
-                )
-            )
+        "error": _collection_error_for_display(
+            job.error,
+            manual_review_required=manual_review_required,
+            has_account=bool(job.account_id),
         ),
+        "error_detail": job.error,
+        "blocked_reason": job.blocked_reason or "",
+        "blocked_signal": job.blocked_signal or "",
+        "manual_review_required": manual_review_required,
+        "verification_required": verification_required,
+        "verify_url": _collection_verify_url(job, keywords),
         "cancel_requested": job.cancel_requested,
         "created_at": job.created_at.isoformat() if job.created_at else None,
         "started_at": job.started_at.isoformat() if job.started_at else None,
@@ -321,7 +392,7 @@ def _collection_local_media_paths(row: KeywordCollectionContent) -> list[Path]:
     return sorted(candidates, key=_collection_media_sort_key)
 
 
-def _collection_content_dict(row: KeywordCollectionContent) -> dict:
+def _collection_content_url(row: KeywordCollectionContent) -> str:
     if row.platform == "xhs":
         query = urlencode({
             "xsec_token": row.xsec_token,
@@ -330,35 +401,39 @@ def _collection_content_dict(row: KeywordCollectionContent) -> dict:
         url = f"https://www.xiaohongshu.com/explore/{row.aweme_id}"
         if query:
             url += "?" + query
-    elif row.platform == "rednote":
-        url = row.source_url or build_rednote_note_url(
+        return url
+    if row.platform == "rednote":
+        return row.source_url or build_rednote_note_url(
             row.aweme_id,
             xsec_token=row.xsec_token or "",
             xsec_source=row.xsec_source or "pc_search",
         )
-    elif row.platform == "kuaishou":
-        url = f"https://www.kuaishou.com/short-video/{row.aweme_id}"
-    elif row.platform == "shipinhao":
-        url = row.source_url or "https://channels.weixin.qq.com/platform/post/list"
-    elif row.platform == "tiktok":
-        url = row.source_url or ""
-    elif row.platform == "bilibili":
+    if row.platform == "kuaishou":
+        return f"https://www.kuaishou.com/short-video/{row.aweme_id}"
+    if row.platform == "shipinhao":
+        return row.source_url or "https://channels.weixin.qq.com/platform/post/list"
+    if row.platform == "tiktok":
+        return row.source_url or ""
+    if row.platform == "bilibili":
         aid_str = str(row.aweme_id or "")
-        url = row.source_url or (
+        return row.source_url or (
             f"https://www.bilibili.com/opus/{aid_str}"
             if aid_str.isdigit() and len(aid_str) >= 15
             else f"https://www.bilibili.com/video/{aid_str}"
         )
-    elif row.platform == "instagram":
-        url = row.source_url or f"https://www.instagram.com/p/{row.aweme_id}/"
-    elif row.platform == "twitter":
-        url = row.source_url or f"https://x.com/i/web/status/{row.aweme_id}"
-    elif row.platform == "facebook":
-        url = row.source_url or f"https://www.facebook.com/permalink.php?story_fbid={row.aweme_id}"
-    elif row.platform == "youtube":
-        url = row.source_url or f"https://www.youtube.com/watch?v={row.aweme_id}"
-    else:
-        url = f"https://www.douyin.com/video/{row.aweme_id}"
+    if row.platform == "instagram":
+        return row.source_url or f"https://www.instagram.com/p/{row.aweme_id}/"
+    if row.platform == "twitter":
+        return row.source_url or f"https://x.com/i/web/status/{row.aweme_id}"
+    if row.platform == "facebook":
+        return row.source_url or f"https://www.facebook.com/permalink.php?story_fbid={row.aweme_id}"
+    if row.platform == "youtube":
+        return row.source_url or f"https://www.youtube.com/watch?v={row.aweme_id}"
+    return f"https://www.douyin.com/video/{row.aweme_id}"
+
+
+def _collection_content_dict(row: KeywordCollectionContent) -> dict:
+    url = _collection_content_url(row)
     local_files = _collection_local_media_paths(row)
     local_cover = thumb_cache.find_work_local_cover(row.local_path, row.aweme_id)
     remote_medias = _collection_remote_medias(row)
@@ -374,7 +449,7 @@ def _collection_content_dict(row: KeywordCollectionContent) -> dict:
     )
     return {
         "id": row.id, "job_id": row.job_id, "platform": row.platform,
-        "keyword": row.keyword, "aweme_id": row.aweme_id, "desc": row.desc,
+        "keyword": "、".join(row.source_keywords), "aweme_id": row.aweme_id, "desc": row.desc,
         "author_name": row.author_name, "author_id": row.author_id,
         "media_type": row.media_type, "create_time": row.create_time,
         "cover_url": cover_api_url,
@@ -396,6 +471,7 @@ def _collection_content_dict(row: KeywordCollectionContent) -> dict:
 def _collection_comment_dict(row: KeywordCollectionComment, content=None) -> dict:
     payload = {
         "id": row.id, "job_id": row.job_id, "content_id": row.content_id,
+        "platform": row.platform or "",
         "aweme_id": row.aweme_id, "comment_id": row.comment_id,
         "text": row.text, "user_nickname": row.user_nickname,
         "user_sec_uid": row.user_sec_uid, "ip_label": row.ip_label,
@@ -403,17 +479,34 @@ def _collection_comment_dict(row: KeywordCollectionComment, content=None) -> dic
         "reply_to": row.reply_to,
     }
     if content is not None:
-        payload["source_keyword"] = content.keyword or ""
+        payload["source_keyword"] = "、".join(content.source_keywords)
         payload["source_desc"] = content.desc or ""
+        payload["source_author"] = content.author_name or ""
+        payload["source_url"] = _collection_content_url(content)
     else:
         payload["source_keyword"] = ""
         payload["source_desc"] = ""
+        payload["source_author"] = ""
+        payload["source_url"] = ""
     return payload
+
+
+def _collection_comment_ordering(sort: str = "latest"):
+    if sort == "oldest":
+        return (KeywordCollectionComment.create_time.asc(),
+                KeywordCollectionComment.id.asc())
+    if sort == "likes_desc":
+        return (KeywordCollectionComment.like_count.desc(),
+                KeywordCollectionComment.create_time.desc(),
+                KeywordCollectionComment.id.desc())
+    return (KeywordCollectionComment.create_time.desc(),
+            KeywordCollectionComment.id.desc())
 
 
 def _collection_comment_query(session, job_id: int, *, content_id: int | None = None,
                               q: str = "", ip_label: str = "",
-                              user_sec_uid: str = "", dedupe_users: bool = False):
+                              user_sec_uid: str = "", dedupe_users: bool = False,
+                              reply_type: str = ""):
     """Build the shared comment query used by the modal and Excel export."""
     job = session.get(KeywordCollectionJob, job_id)
     if not job:
@@ -433,6 +526,10 @@ def _collection_comment_query(session, job_id: int, *, content_id: int | None = 
         conditions.append(KeywordCollectionComment.ip_label.contains(region_query))
     if sec_uid_query:
         conditions.append(KeywordCollectionComment.user_sec_uid.contains(sec_uid_query))
+    if reply_type == "top":
+        conditions.append(func.coalesce(KeywordCollectionComment.reply_to, "") == "")
+    elif reply_type == "reply":
+        conditions.append(func.coalesce(KeywordCollectionComment.reply_to, "") != "")
     if dedupe_users:
         conditions.append(func.coalesce(KeywordCollectionComment.user_sec_uid, "") != "")
         ranked = select(
